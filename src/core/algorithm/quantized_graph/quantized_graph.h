@@ -27,6 +27,7 @@
 #include <new>
 #include <numeric>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -56,7 +57,7 @@ class QuantizedGraph {
   // may expose decoded coordinates independently of this storage format.
   QuantizedGraph(size_t dimension, Codec codec, size_t max_neighbors,
                  size_t stored_vector_bytes, bool cosine,
-                 std::string model_data);
+                 std::string router_data);
 
   void clear();
   template <class Graph>
@@ -244,7 +245,7 @@ class QuantizedGraph {
   bool build_block(const Graph &entity, NodeId id, const void *center,
                    Block *slot, Scratch &scratch, int &error) const;
 
-  std::string model_data_;
+  std::string router_data_;
   size_t dimension_;
   size_t stored_vector_bytes_;
   size_t stored_center_bytes_;
@@ -268,8 +269,8 @@ template <class Codec>
 QuantizedGraph<Codec>::QuantizedGraph(size_t dimension, Codec codec,
                                       size_t max_neighbors,
                                       size_t stored_vector_bytes, bool cosine,
-                                      std::string model_data)
-    : model_data_(std::move(model_data)),
+                                      std::string router_data)
+    : router_data_(std::move(router_data)),
       dimension_(dimension),
       stored_vector_bytes_(stored_vector_bytes),
       codec_(std::move(codec)) {
@@ -392,9 +393,10 @@ bool QuantizedGraph<Codec>::build_block(const Graph &entity, NodeId id,
                 scratch.encoded.begin() + i * dim);
     }
 
-    codec_.encode(scratch.encoded_center.data(), scratch.encoded.data(), count,
-                  const_cast<char *>(block->codes()) +
-                      (offset / batch_size) * batch_bytes);
+    error = codec_.encode(
+        scratch.encoded_center.data(), scratch.encoded.data(), count,
+        const_cast<char *>(block->codes()) + (offset / batch_size) * batch_bytes);
+    if (error != 0) return false;
   }
 
   return true;
@@ -406,9 +408,9 @@ int QuantizedGraph<Codec>::prepare_router(const Graph &entity, size_t doc_cnt) {
   integer_router_.clear();
   center_shift_.assign(dimension_, 0.f);
   integer_shift_.assign(dimension_, 0.f);
-  if (!model_data_.empty() &&
+  if (!router_data_.empty() &&
       !QuantizedGraphIntegerRouter::read_mean_data(
-          model_data_, doc_cnt, center_shift_, dimension_, cosine_))
+          router_data_, doc_cnt, center_shift_, dimension_, cosine_))
     return IndexError_Mismatch;
 
   center_shift_norm2_ = 0;
@@ -417,10 +419,10 @@ int QuantizedGraph<Codec>::prepare_router(const Graph &entity, size_t doc_cnt) {
     center_shift_norm2_ += double(v) * v;
   }
 
-  if (!model_data_.empty()) {
+  if (!router_data_.empty()) {
     std::vector<float> route_mean;
     codec_.transform(center_shift_.data(), route_mean);
-    if (!integer_router_.load_data(model_data_, center_shift_, entity, doc_cnt,
+    if (!integer_router_.load_data(router_data_, center_shift_, entity, doc_cnt,
                                    &route_mean, cosine_))
       return IndexError_Mismatch;
   }
@@ -535,61 +537,73 @@ int QuantizedGraph<Codec>::prebuild(const Graph &entity, size_t doc_cnt,
   auto worker = [&](size_t part) {
     Scratch scratch;
     auto &centroid = centroid_parts[part];
-    try {
-      while (first_error.load(std::memory_order_relaxed) == 0) {
-        const NodeId id = next_id.fetch_add(1, std::memory_order_relaxed);
-        if (id >= doc_cnt) break;
+    while (first_error.load(std::memory_order_relaxed) == 0) {
+      const NodeId id = next_id.fetch_add(1, std::memory_order_relaxed);
+      if (id >= doc_cnt) break;
 
-        auto *slot = reinterpret_cast<Block *>(
-            arena.get() + static_cast<size_t>(id) * stride_);
+      auto *slot = reinterpret_cast<Block *>(
+          arena.get() + static_cast<size_t>(id) * stride_);
 
-        // Persisted slots must not contain uninitialized padding or dead lanes.
-        std::memset(slot, 0, stride_);
-        if (!entity.valid(id)) {
-          auto *empty = new (slot) Block{};
-          empty->center_bytes = static_cast<uint32_t>(stored_center_bytes_);
-          empty->neighbor_bytes = static_cast<uint32_t>(neighbor_bytes_);
-          std::fill_n(empty->center(), stored_center_bytes_, uint8_t{0});
-          continue;
-        }
-
-        typename Graph::Vector raw;
-        int ret = entity.get_vector(id, raw);
-        if (ret != 0) {
-          first_error.store(ret);
-          return;
-        }
-
-        if (raw.data() == nullptr) {
-          first_error.store(IndexError_Mismatch);
-          return;
-        }
-
-        const auto *values = static_cast<const float *>(raw.data());
-        for (size_t d = 0; d < dimension_; ++d) centroid[d] += values[d];
-        ++valid_counts[part];
-
-        int error = 0;
-        if (!build_block(entity, id, raw.data(), slot, scratch, error)) {
-          first_error.store(error);
-          return;
-        }
+      // Persisted slots must not contain uninitialized padding or dead lanes.
+      std::memset(slot, 0, stride_);
+      if (!entity.valid(id)) {
+        auto *empty = new (slot) Block{};
+        empty->center_bytes = static_cast<uint32_t>(stored_center_bytes_);
+        empty->neighbor_bytes = static_cast<uint32_t>(neighbor_bytes_);
+        std::fill_n(empty->center(), stored_center_bytes_, uint8_t{0});
+        continue;
       }
-    } catch (const std::exception &e) {
-      LOG_ERROR("Quantized graph encoding failed: %s", e.what());
-      first_error.store(IndexError_Runtime);
+
+      typename Graph::Vector raw;
+      int ret = entity.get_vector(id, raw);
+      if (ret != 0) {
+        first_error.store(ret);
+        return;
+      }
+
+      if (raw.data() == nullptr) {
+        first_error.store(IndexError_Mismatch);
+        return;
+      }
+
+      const auto *values = static_cast<const float *>(raw.data());
+      for (size_t d = 0; d < dimension_; ++d) centroid[d] += values[d];
+      ++valid_counts[part];
+
+      int error = 0;
+      if (!build_block(entity, id, raw.data(), slot, scratch, error)) {
+        first_error.store(error);
+        return;
+      }
     }
   };
 
-  {
+  auto run_workers = [&](const auto &work) {
+    auto run = [&](size_t part) {
+      try {
+        work(part);
+      } catch (const std::bad_alloc &) {
+        first_error.store(IndexError_NoMemory);
+      } catch (const std::exception &e) {
+        LOG_ERROR("Quantized graph worker failed: %s", e.what());
+        first_error.store(IndexError_Runtime);
+      }
+    };
     std::vector<std::thread> pool;
-    for (size_t i = 0; i < nthreads; ++i) pool.emplace_back(worker, i);
+    try {
+      pool.reserve(nthreads);
+      for (size_t i = 0; i < nthreads; ++i) pool.emplace_back(run, i);
+    } catch (const std::bad_alloc &) {
+      first_error.store(IndexError_NoMemory);
+    } catch (const std::system_error &e) {
+      LOG_ERROR("Failed to start quantized graph worker: %s", e.what());
+      first_error.store(IndexError_Runtime);
+    }
     for (auto &t : pool) t.join();
-  }
-
-  if (first_error.load() != 0) {
     return first_error.load();
-  }
+  };
+  int ret = run_workers(worker);
+  if (ret != 0) return ret;
 
   std::vector<double> centroid(dimension_, 0.0);
   for (const auto &part : centroid_parts)
@@ -605,7 +619,7 @@ int QuantizedGraph<Codec>::prebuild(const Graph &entity, size_t doc_cnt,
   std::vector<NodeId> best_ids(nthreads, kInvalidNodeId);
   std::vector<double> best_dists(nthreads, std::numeric_limits<double>::max());
   auto entry_worker = [&](size_t part) {
-    while (true) {
+    while (first_error.load(std::memory_order_relaxed) == 0) {
       const NodeId id = next_entry_id.fetch_add(1, std::memory_order_relaxed);
       if (id >= doc_cnt) break;
       if (!entity.valid(id)) continue;
@@ -627,11 +641,8 @@ int QuantizedGraph<Codec>::prebuild(const Graph &entity, size_t doc_cnt,
     }
   };
 
-  {
-    std::vector<std::thread> pool;
-    for (size_t i = 0; i < nthreads; ++i) pool.emplace_back(entry_worker, i);
-    for (auto &t : pool) t.join();
-  }
+  ret = run_workers(entry_worker);
+  if (ret != 0) return ret;
 
   entry_ = kInvalidNodeId;
   double best = std::numeric_limits<double>::max();
@@ -692,7 +703,8 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
   }
 
   beam.reset();
-  beam.insert(entry, std::numeric_limits<float>::max());
+  const int seed_ret = beam.insert(entry, std::numeric_limits<float>::max());
+  if (seed_ret != 0) return seed_ret;
   state.refine_candidates.clear();
   state.refine_best.clear();
 
@@ -822,7 +834,7 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
         bucket->cover_initial_range(maximum);
       }
 
-      return 0;
+      return bucket->reserve_insertions(count);
     }
   } scan{*this,
          ctx,
@@ -864,7 +876,6 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
       std::array<uint32_t, Codec::kBatchSize> bins;
       beam.locate_batch(distances, bins.data(), count);
       uint32_t accepted = visited->unvisited_batch(ids, distances, count);
-      beam.reserve_insertions(count);
 
       // The estimated Top-K threshold can only decrease. Once stopping is
       // enabled, a bin that fails the stop rule now can never be expanded.
