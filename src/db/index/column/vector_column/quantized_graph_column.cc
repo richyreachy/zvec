@@ -134,8 +134,6 @@ Status QuantizedGraphColumn::search_ids(const void *vector,
   if (scores) std::fill_n(scores, k, std::numeric_limits<float>::quiet_NaN());
   const auto &s = *state_;
   if (!s.runner) return Status::OK();
-  // Cache the validated framework parameters by value. QueryParams objects
-  // may be mutated or replaced between calls on the same thread.
   const auto settings =
       std::make_tuple(p->capacity, p->margin, p->bucket_width,
                       p->max_expansions, p->route_beam, p->uncertainty_bonus);

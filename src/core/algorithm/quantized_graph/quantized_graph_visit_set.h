@@ -31,8 +31,6 @@ class QuantizedGraphVisitSet {
   void reset(size_t expect, size_t domain = 0) {
     const size_t words = domain / 32 + (domain % 32 != 0);
 
-    // Bound bitmap storage relative to the hash table, and leave the reserved
-    // ID outside the bitmap even when the domain ends in a partial word.
     if (words && words <= size_t{kEmpty} / 32 &&
         words / 32 + (words % 32 != 0) <= expect) {
       if (dense_.size() != words)
@@ -73,7 +71,6 @@ class QuantizedGraphVisitSet {
       i = (i + 1) & mask_;
     }
 
-    // Table completely full: entries beyond it live in the overflow set.
     return id == kEmpty || overflow_.find(id) != overflow_.end();
   }
 
@@ -125,7 +122,6 @@ class QuantizedGraphVisitSet {
       keep &= finite;
       pending &= finite;
 
-      // Bitmap overflow and hash collisions share the scalar lookup.
       while (pending) {
         const unsigned lane = __builtin_ctz(pending);
         pending &= pending - 1;

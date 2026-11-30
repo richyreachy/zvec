@@ -162,8 +162,6 @@ class QuantizedGraphQuery {
   float g_add_ = 0.0f;
 };
 
-// The pinned RaBitQ 0.7 dependency accumulates into int32_t, including the
-// maximum supported dimension with four rotation views.
 template <size_t Fixed>
 __attribute__((target("avx512f,avx512bw,avx512dq"))) inline bool
 QuantizedGraphFixedScan(const uint8_t *codes, const uint8_t *lut, size_t,
@@ -175,8 +173,6 @@ QuantizedGraphFixedScan(const uint8_t *codes, const uint8_t *lut, size_t,
   __m512i sums0 = _mm512_setzero_si512();
   __m512i sums1 = _mm512_setzero_si512();
   const __m512i nibble = _mm512_set1_epi8(15);
-  // Specialize common padded dimensions so the compiler can unroll each
-  // packed LUT scan. Keep sums in registers through widening and conversion.
   for (size_t dim = 0; dim < padded_dim; dim += 1024) {
     const size_t slice = (padded_dim - dim < 1024) ? padded_dim - dim : 1024;
     __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
@@ -208,8 +204,6 @@ QuantizedGraphFixedScan(const uint8_t *codes, const uint8_t *lut, size_t,
         sums1, _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(sum, 1)));
   }
 
-  // These navigation estimates allow the caller's floating-point contraction
-  // policy; they need not round identically to the generic scan kernel.
   const __m512 center = _mm512_set1_ps(center_distance);
   const __m512 width = _mm512_set1_ps(delta);
   const __m512 vl = _mm512_set1_ps(sum_vl);
@@ -236,7 +230,6 @@ inline bool QuantizedGraphFixedScanDispatch(const uint8_t *codes,
                                             float center, float delta,
                                             float sum, float bias,
                                             float *distances) {
-  // Keep the portable fallback for unsupported CPUs and other dimensions.
   if (!__builtin_cpu_supports("avx512f") ||
       !__builtin_cpu_supports("avx512bw") ||
       !__builtin_cpu_supports("avx512dq"))
@@ -270,8 +263,6 @@ inline void ScanQuantizedGraphBatchUnrolled(const char *codes,
                                             float *distances) {
   constexpr size_t batch_size = rabitqlib::fastscan::kBatchSize;
   rabitqlib::ConstQGBatchDataMap<float> batch(codes, padded_dim);
-  // RaBitQ 0.7 stores factors as packed bytes. Load them directly through
-  // the SIMD byte-addressed interface without creating float objects here.
   using Offsets = rabitqlib::detail::BatchCodeOffsets<float>;
   if (QuantizedGraphFixedScanDispatch(
           batch.bin_code(), query.lut(), padded_dim,
@@ -281,7 +272,6 @@ inline void ScanQuantizedGraphBatchUnrolled(const char *codes,
     return;
   }
   std::array<uint32_t, batch_size> sums{};
-  // Match the installed FastScan API while retaining bounded slices for 0.1.
   using Accumulator = std::conditional_t<
       std::is_invocable_v<decltype(&rabitqlib::fastscan::accumulate),
                           const uint8_t *, const uint8_t *, int32_t *, size_t>,

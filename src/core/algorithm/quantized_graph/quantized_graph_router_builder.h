@@ -286,7 +286,6 @@ class QuantizedGraphRouterBuilder {
     model_.anchors = data.ids.size();
   }
 
-  // Rejection sampling rather than implementation-defined distributions.
   size_t random_below(size_t n) {
     const uint64_t bound = uint64_t(n), threshold = -bound % bound;
     uint64_t value;
