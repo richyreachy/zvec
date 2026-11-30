@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "quantized_graph_searcher.h"
-#include "quantized_graph_index.h"
 #include <zvec/core/framework/index_factory.h>
+#include "quantized_graph_index.h"
 #include "quantized_graph_query.h"
 #include "quantized_graph_search_context.h"
 
@@ -53,8 +53,7 @@ class GraphContext final : public QuantizedGraphSearchContext {
     o.max_expansions = expansions;
     o.route_beam = beam;
     o.uncertainty_bonus = bonus;
-    if (!c || !std::isfinite(o.margin) ||
-        (o.margin < 0 && o.margin != -1) ||
+    if (!c || !std::isfinite(o.margin) || (o.margin < 0 && o.margin != -1) ||
         !(o.bucket_width >= 0 && o.bucket_width <= 1) || o.route_beam > 4 ||
         !(o.uncertainty_bonus >= 0 && o.uncertainty_bonus <= 1))
       return IndexError_InvalidArgument;
@@ -75,8 +74,8 @@ class GraphContext final : public QuantizedGraphSearchContext {
         !get("uncertainty_bonus", o.uncertainty_bonus) ||
         !get("max_expansions", o.max_expansions))
       return IndexError_InvalidArgument;
-    return configure(c, o.margin, o.bucket_width, o.max_expansions, o.route_beam,
-                     o.uncertainty_bonus);
+    return configure(c, o.margin, o.bucket_width, o.max_expansions,
+                     o.route_beam, o.uncertainty_bonus);
   }
 
   size_t dimension;
@@ -127,8 +126,8 @@ int QuantizedGraphSearcher::load(IndexStorage::Pointer storage,
 
 IndexContext::Pointer QuantizedGraphSearcher::create_context() const {
   if (!entity_.index()) return nullptr;
-  auto c = std::make_unique<GraphContext>(
-      entity_.data()->dimension, entity_.data()->cosine, distance_);
+  auto c = std::make_unique<GraphContext>(entity_.data()->dimension,
+                                          entity_.data()->cosine, distance_);
   if (c->update(params_)) return nullptr;
   return c;
 }
@@ -137,8 +136,10 @@ int QuantizedGraphSearcher::search_impl(const void *v, const IndexQueryMeta &m,
                                         uint32_t count,
                                         Context::Pointer &ctx) const {
   auto *c = dynamic_cast<GraphContext *>(ctx.get());
-  if (!entity_.index() || !c || (!v && count) || c->dimension != entity_.data()->dimension ||
-      c->cosine != entity_.data()->cosine || m.dimension() != entity_.data()->dimension ||
+  if (!entity_.index() || !c || (!v && count) ||
+      c->dimension != entity_.data()->dimension ||
+      c->cosine != entity_.data()->cosine ||
+      m.dimension() != entity_.data()->dimension ||
       m.data_type() != IndexMeta::DT_FP32 ||
       m.element_size() != meta_.element_size())
     return IndexError_InvalidArgument;
@@ -164,9 +165,12 @@ int QuantizedGraphSearcher::search_impl(const void *v, const IndexQueryMeta &m,
     }
     QuantizedGraphQuery::Filter filter;
     if (c->filter().is_valid())
-      filter = [this, c](uint32_t id) { return c->filter()(entity_.keys()[id]); };
-    int rc = c->query.reset(q, std::min<size_t>(c->topk(), entity_.keys().size()),
-                            c->capacity, c->options, 0, std::move(filter));
+      filter = [this, c](uint32_t id) {
+        return c->filter()(entity_.keys()[id]);
+      };
+    int rc =
+        c->query.reset(q, std::min<size_t>(c->topk(), entity_.keys().size()),
+                       c->capacity, c->options, 0, std::move(filter));
     if (!rc) rc = entity_.index()->search(*entity_.data(), c->query);
     if (rc) return rc;
     for (auto &hit : c->query.results()) {
