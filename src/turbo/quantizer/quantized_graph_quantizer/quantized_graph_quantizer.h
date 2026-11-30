@@ -54,7 +54,7 @@ class QuantizedGraphBlockQuantizer {
       std::string external;
       if (!quantizer_data) {
         if (const char *path = std::getenv("QG_BLOCK_MODEL")) {
-          const int ret = read_model(path, external);
+          const int ret = read_quantizer_data(path, external);
           if (ret != 0) return ret;
         }
         quantizer_data = &external;
@@ -65,7 +65,7 @@ class QuantizedGraphBlockQuantizer {
       const int rotation_ret = codec.rotation_.init(dimension);
       if (rotation_ret != 0) return rotation_ret;
       if (!bytes.empty()) {
-        const int ret = codec.parse_model(dimension, bytes);
+        const int ret = codec.parse_quantizer_data(dimension, bytes);
         if (ret != 0) return ret;
         codec.quantizer_data_ = bytes;
       }
@@ -284,7 +284,7 @@ class QuantizedGraphBlockQuantizer {
  private:
   explicit QuantizedGraphBlockQuantizer(bool cosine) : cosine_(cosine) {}
 
-  static int read_model(const char *path, std::string &data) {
+  static int read_quantizer_data(const char *path, std::string &data) {
     if (!*path) return 0;
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     const auto size = file.tellg();
@@ -295,8 +295,9 @@ class QuantizedGraphBlockQuantizer {
     return file.read(data.data(), size) ? 0 : core::IndexError_ReadData;
   }
 
-  int parse_model(size_t dimension, const std::string &bytes) {
-    std::istringstream file(bytes, std::ios::in | std::ios::binary);
+  int parse_quantizer_data(size_t dimension,
+                           const std::string &quantizer_data) {
+    std::istringstream file(quantizer_data, std::ios::in | std::ios::binary);
     uint32_t header[5]{};
     file.read(reinterpret_cast<char *>(header), sizeof(header));
     file.read(reinterpret_cast<char *>(&lambda_), sizeof(lambda_));
