@@ -44,6 +44,7 @@ class QuantizedGraphBlockQuantizer {
   };
   // Covers rank-32, 4096D, four-view models, including their metadata.
   static constexpr size_t kMaxModelBytes = 4 << 20;
+
   static std::string read_model(const std::string &path) {
     if (path.empty()) return {};
     std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -56,6 +57,7 @@ class QuantizedGraphBlockQuantizer {
       throw std::runtime_error("cannot read block codebook file");
     return data;
   }
+
   // An explicit byte string (including empty/RaBitQ) never consults the
   // environment. Persisted snapshots must use exactly their embedded codec.
   explicit QuantizedGraphBlockQuantizer(size_t dimension, bool cosine = false,
@@ -141,30 +143,38 @@ class QuantizedGraphBlockQuantizer {
     bonus_scale_ = float(2 * std::sqrt(total / (16 * block_dim_)));
     rotation_.rotate(mean.data(), mean_);
   }
+
   size_t encoded_dim() const {
     return rotation_.padded_dim();
   }
+
   size_t rotation_views() const {
     return rotation_.views();
   }
+
   const std::string &model_data() const {
     return model_data_;
   }
+
   size_t quantized_dim() const {
     return block_dim_ ? code_dim_ : encoded_dim();
   }
+
   // One scale and FP16 coefficients per 32-neighbor batch. No full local
   // center.
   size_t anchor_bytes() const {
     return rank_ ? 16 + rank_ * 2 : 0;
   }
+
   size_t batch_bytes() const {
     return anchor_bytes() +
            rabitqlib::QGBatchDataMap<float>::data_bytes(quantized_dim());
   }
+
   void transform(const void *vector, std::vector<float> &out) const {
     rotation_.rotate(vector, out);
   }
+
   void encode(const float *center, const float *vectors, size_t count,
               char *codes) const {
     if (!block_dim_) {
@@ -273,6 +283,7 @@ class QuantizedGraphBlockQuantizer {
     rabitqlib::fastscan::pack_codes(code_dim_, compact.data(), count,
                                     batch.bin_code());
   }
+
   void prepare_query(const void *vector, Query &query) const {
     rotation_.rotate(vector, query.rotated, true);
     if (rank_) {
@@ -301,12 +312,14 @@ class QuantizedGraphBlockQuantizer {
     }
     query.mean_distance = cosine_ ? float(1 - value) : float(value);
   }
+
   __attribute__((always_inline)) void scan(const char *codes, Query &query,
                                            float center_distance,
                                            float *distances,
                                            float uncertainty_bonus = 0) const {
     scan_unrolled(codes, query, center_distance, distances, uncertainty_bonus);
   }
+
   void scan_unrolled(const char *codes, Query &query, float center_distance,
                      float *distances, float uncertainty_bonus = 0) const {
     float navigation = block_dim_ ? (1 - lambda_) * center_distance +
