@@ -249,6 +249,7 @@ class QuantizedGraph {
   bool build_block(const Graph &entity, NodeId id, const void *center,
                    Block *slot, Scratch &scratch, int &error) const;
 
+ private:
   std::string router_data_;
   size_t dimension_;
   size_t stored_vector_bytes_;

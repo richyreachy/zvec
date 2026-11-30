@@ -31,6 +31,8 @@ class QuantizedGraphColumn {
 
  private:
   struct State;
+
+ private:
   std::shared_ptr<State> state_;
 };
 
