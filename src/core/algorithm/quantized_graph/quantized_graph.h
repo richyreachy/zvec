@@ -61,8 +61,8 @@ class QuantizedGraph {
 
   void clear();
   template <class Graph>
-  int prebuild(const Graph &graph, size_t doc_cnt, size_t threads,
-               const ailego::Params &page_params = {});
+  int build(const Graph &graph, size_t doc_cnt, size_t threads,
+            const ailego::Params &page_params = {});
 
   template <class Writer>
   bool dump(Writer &write) const;
@@ -256,7 +256,7 @@ class QuantizedGraph {
   Codec codec_;
   QuantizedGraphIntegerRouter integer_router_;
 
-  // Immutable after prebuild and before the next clear(); read lock-free.
+  // Immutable after build and before the next clear(); read lock-free.
   std::unique_ptr<char[], ArenaDeleter> arena_;
   NodeId arena_count_{0};
   size_t stride_{0};
@@ -504,9 +504,9 @@ int QuantizedGraph<Codec>::load(const Graph &entity, size_t doc_cnt,
 
 template <class Codec>
 template <class Graph>
-int QuantizedGraph<Codec>::prebuild(const Graph &entity, size_t doc_cnt,
-                                    size_t threads,
-                                    const ailego::Params &page_params) {
+int QuantizedGraph<Codec>::build(const Graph &entity, size_t doc_cnt,
+                                 size_t threads,
+                                 const ailego::Params &page_params) {
   if (dimension_ == 0 || dimension_ > 4096 ||
       !__builtin_cpu_supports("avx512vnni"))
     return IndexError_Mismatch;
