@@ -391,9 +391,10 @@ bool QuantizedGraph<Codec>::build_block(const Graph &entity, NodeId id,
                 scratch.encoded.begin() + i * dim);
     }
 
-    error = codec_.encode(
-        scratch.encoded_center.data(), scratch.encoded.data(), count,
-        const_cast<char *>(block->codes()) + (offset / batch_size) * batch_bytes);
+    error = codec_.encode(scratch.encoded_center.data(), scratch.encoded.data(),
+                          count,
+                          const_cast<char *>(block->codes()) +
+                              (offset / batch_size) * batch_bytes);
     if (error != 0) return false;
   }
 
@@ -537,8 +538,8 @@ int QuantizedGraph<Codec>::prebuild(const Graph &entity, size_t doc_cnt,
       const NodeId id = next_id.fetch_add(1, std::memory_order_relaxed);
       if (id >= doc_cnt) break;
 
-      auto *slot = reinterpret_cast<Block *>(
-          arena.get() + static_cast<size_t>(id) * stride_);
+      auto *slot = reinterpret_cast<Block *>(arena.get() +
+                                             static_cast<size_t>(id) * stride_);
 
       // Persisted slots must not contain uninitialized padding or dead lanes.
       std::memset(slot, 0, stride_);

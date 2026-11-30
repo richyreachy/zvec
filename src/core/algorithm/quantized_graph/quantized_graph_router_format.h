@@ -14,9 +14,9 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string_view>
-#include <cstdio>
 #include "turbo/preprocessor/quantized_graph_rotator/quantized_graph_rotator.h"
 
 namespace zvec::core {

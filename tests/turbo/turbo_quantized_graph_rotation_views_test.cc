@@ -88,7 +88,8 @@ TEST(QuantizedGraphRotatorViews,
      RaBitQCodecMetadataIsSelfDescribingAndValidated) {
   const std::string legacy;
   std::optional<QuantizedGraphBlockQuantizer> parsed;
-  ASSERT_EQ(0, QuantizedGraphBlockQuantizer::create(100, true, parsed, &legacy));
+  ASSERT_EQ(0,
+            QuantizedGraphBlockQuantizer::create(100, true, parsed, &legacy));
   EXPECT_EQ(128u, parsed->encoded_dim());
   // V2 RaBitQ descriptor: magic, version, input dimension, block=0, kind=0,
   // lambda=0 (float bits), followed by rotation views.
@@ -101,27 +102,32 @@ TEST(QuantizedGraphRotatorViews,
   EXPECT_EQ(model, codec.quantizer_data());
   for (size_t size = 1; size < model.size(); ++size) {
     const auto truncated = model.substr(0, size);
-    EXPECT_EQ(core::IndexError_InvalidFormat,
-              QuantizedGraphBlockQuantizer::create(100, true, parsed, &truncated));
+    EXPECT_EQ(
+        core::IndexError_InvalidFormat,
+        QuantizedGraphBlockQuantizer::create(100, true, parsed, &truncated));
   }
   for (uint32_t views : {0u, 3u, 5u, UINT32_MAX}) {
     auto invalid = model;
     std::memcpy(invalid.data() + 24, &views, 4);
-    EXPECT_EQ(core::IndexError_InvalidFormat,
-              QuantizedGraphBlockQuantizer::create(100, true, parsed, &invalid));
+    EXPECT_EQ(
+        core::IndexError_InvalidFormat,
+        QuantizedGraphBlockQuantizer::create(100, true, parsed, &invalid));
   }
-  const std::string oversized(QuantizedGraphBlockQuantizer::kMaxModelBytes + 1, 'x');
-  EXPECT_EQ(core::IndexError_InvalidFormat,
-            QuantizedGraphBlockQuantizer::create(100, true, parsed, &oversized));
+  const std::string oversized(QuantizedGraphBlockQuantizer::kMaxModelBytes + 1,
+                              'x');
+  EXPECT_EQ(
+      core::IndexError_InvalidFormat,
+      QuantizedGraphBlockQuantizer::create(100, true, parsed, &oversized));
   EXPECT_EQ(model, parsed->quantizer_data());
-  EXPECT_EQ(core::IndexError_InvalidArgument,
-            parsed->encode(nullptr, nullptr,
-                           QuantizedGraphBlockQuantizer::kBatchSize + 1, nullptr));
+  EXPECT_EQ(
+      core::IndexError_InvalidArgument,
+      parsed->encode(nullptr, nullptr,
+                     QuantizedGraphBlockQuantizer::kBatchSize + 1, nullptr));
   auto extra = model + '\0';
   EXPECT_EQ(core::IndexError_InvalidFormat,
-              QuantizedGraphBlockQuantizer::create(100, true, parsed, &extra));
+            QuantizedGraphBlockQuantizer::create(100, true, parsed, &extra));
   EXPECT_EQ(core::IndexError_InvalidFormat,
-              QuantizedGraphBlockQuantizer::create(99, true, parsed, &model));
+            QuantizedGraphBlockQuantizer::create(99, true, parsed, &model));
 }
 
 TEST(QuantizedGraphBlockCodec, RejectsDegenerateRadialCalibration) {
