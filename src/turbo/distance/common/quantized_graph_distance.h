@@ -68,6 +68,7 @@ class QuantizedGraphQuery {
       lut_ = aligned_lut;
       return;
     }
+
     ref_lut_scratch_.resize(padded_dim * 4);
     ref_lut_.reset(rotated_query, padded_dim, ref_lut_scratch_.data());
     lut_ = ref_lut_.lut();
@@ -86,6 +87,7 @@ class QuantizedGraphQuery {
         (reinterpret_cast<uintptr_t>(lut_storage_.data()) + 63) &
         ~uintptr_t{63});
     ref_lut_scratch_.resize(code_dim * 4);
+
     const bool built =
         structured ? quantized_graph_h8_lut(query, dimension, block, code_dim,
                                             ref_lut_scratch_.data(), out,
@@ -93,6 +95,7 @@ class QuantizedGraphQuery {
                    : quantized_graph_block_lut(
                          query, dimension, book, block, code_dim,
                          ref_lut_scratch_.data(), out, &delta_, &sum_vl_);
+
     if (!built) {
       sum_vl_ = 0;
       float range = 0;
@@ -112,11 +115,13 @@ class QuantizedGraphQuery {
         for (size_t code = 0; code < 16; ++code)
           ref_lut_scratch_[group * 16 + code] -= lo;
       }
+
       delta_ = range > 0 ? range / 255 : 1;
       for (size_t i = 0; i < code_dim * 4; ++i)
         out[i] = uint8_t(std::clamp(
             std::nearbyint(ref_lut_scratch_[i] / delta_), 0.f, 255.f));
     }
+
     lut_ = out;
   }
 
@@ -190,6 +195,7 @@ QuantizedGraphFixedScan(const uint8_t *codes, const uint8_t *lut, size_t,
       a2 = _mm512_add_epi16(a2, hi);
       a3 = _mm512_add_epi16(a3, _mm512_srli_epi16(hi, 8));
     }
+
     a0 = _mm512_sub_epi16(a0, _mm512_slli_epi16(a1, 8));
     a2 = _mm512_sub_epi16(a2, _mm512_slli_epi16(a3, 8));
     const __m512i r0 = _mm512_add_epi16(_mm512_mask_blend_epi64(0xF0, a0, a1),
