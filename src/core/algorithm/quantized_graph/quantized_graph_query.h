@@ -91,6 +91,7 @@ class QuantizedGraphQuery {
   uint32_t topk() const {
     return topk_;
   }
+
   const void *query() const {
     return query_;
   }
@@ -117,9 +118,11 @@ class QuantizedGraphQuery {
   void on_expand() {
     ++expanded_;
   }
+
   uint64_t comparisons() const {
     return comparisons_;
   }
+
   uint64_t expanded() const {
     return expanded_;
   }
