@@ -15,7 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <ailego/internal/cpu_features.h>
-#include <turbo/distance/common/quantized_graph_kernels.h>
+#include <turbo/quantized_graph/quantized_graph_kernels.h>
 #include <zvec/ailego/internal/platform.h>
 
 #if defined(__AVX512F__) && defined(__AVX512BW__)

@@ -21,7 +21,7 @@
 #include <numeric>
 #include <type_traits>
 #include <vector>
-#include <turbo/distance/common/quantized_graph_kernels.h>
+#include <turbo/quantized_graph/quantized_graph_kernels.h>
 #if RABITQ_SUPPORTED
 #include <immintrin.h>
 #include <rabitqlib/fastscan/encoder.hpp>
