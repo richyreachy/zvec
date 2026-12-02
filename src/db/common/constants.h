@@ -79,6 +79,7 @@ const uint32_t INVERT_ID_LIST_SIZE_THRESHOLD = 3;
 
 // FTS (Full-Text Search) column family name suffixes and shared CF name
 constexpr const char *kFtsPositionsSuffix = "$POSITIONS";
+constexpr const char *kFtsScoreRunsSuffix = "$SCORE_RUNS";
 constexpr const char *kFtsTfSuffix = "$TF";
 constexpr const char *kFtsMaxTfSuffix = "$MAX_TF";
 constexpr const char *kFtsDocLenSuffix = "$DOC_LEN";

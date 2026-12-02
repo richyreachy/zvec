@@ -349,6 +349,7 @@ class SegmentImpl : public Segment,
   // FTS helpers
   Status open_fts_indexers(bool create);
   Status close_fts_indexers();
+  Status checkpoint_fts_scores();
   Status flush_fts_indexers();
   Status dump_fts_indexers();
 
@@ -2245,7 +2246,7 @@ Status SegmentImpl::flush_unsafe() {
   CHECK_SEGMENT_READONLY_RETURN_STATUS;
 
   if (wal_file_ == nullptr || !wal_file_->has_record()) {
-    return Status::OK();
+    return checkpoint_fts_scores();
   }
 
   if (wal_file_) {
@@ -4895,11 +4896,24 @@ Status SegmentImpl::open_fts_indexers(bool create) {
   return Status::OK();
 }
 
+Status SegmentImpl::checkpoint_fts_scores() {
+  if (fts_indexer_) {
+    for (const auto &field : collection_schema_->vector_fields()) {
+      if (field->index_type() == IndexType::DISKANN) {
+        return fts_indexer_->checkpoint_scores(doc_ids_.size());
+      }
+    }
+  }
+  return Status::OK();
+}
+
 Status SegmentImpl::flush_fts_indexers() {
   if (!fts_indexer_) {
     return Status::OK();
   }
-  return fts_indexer_->flush();
+  auto status = fts_indexer_->flush();
+  CHECK_RETURN_STATUS(status);
+  return checkpoint_fts_scores();
 }
 
 Status SegmentImpl::close_fts_indexers() {
