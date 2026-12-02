@@ -170,6 +170,9 @@ class FtsColumnIndexer {
    */
   Result<void> convert_postings_to_bitpacked();
 
+  // Called with the segment write lock, like seal. Publish only complete runs.
+  Status checkpoint_scores(uint64_t row_count);
+
   uint64_t total_docs() const {
     return total_docs_.load(std::memory_order_relaxed);
   }
@@ -204,6 +207,8 @@ class FtsColumnIndexer {
       const std::vector<rocksdb::Slice> &terms) const;
 
   // --- Write helpers ---
+  Status invalidate_scores(uint32_t doc_id);
+
   static void encode_varint(uint32_t value, std::string *output);
   static std::string encode_positions(const std::vector<uint32_t> &positions);
 
@@ -225,6 +230,8 @@ class FtsColumnIndexer {
   mutable std::atomic<int> cf_counter_{0};
   std::atomic<bool> cf_dropped_{false};
   rocksdb::ColumnFamilyHandle *stat_cf_{nullptr};
+  rocksdb::ColumnFamilyHandle *score_runs_cf_{nullptr};
+  std::atomic<uint64_t> score_run_end_{0};
 
   // Minimum doc length observed so far. Used as a (loose) lower bound on
   // doc_len when computing the WAND max_score for Roaring-format postings.

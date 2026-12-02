@@ -56,6 +56,11 @@ class TermDocIterator : public DocIterator {
                   rocksdb::ColumnFamilyHandle *doc_len_cf,
                   std::atomic<int> *cf_counter, float boost = 1.0f);
 
+  void set_score_runs(rocksdb::ColumnFamilyHandle *cf, uint64_t end) {
+    score_runs_cf_ = cf;
+    score_run_end_ = end;
+  }
+
   ~TermDocIterator() override;
 
   /*! BitPacked mode constructor.
@@ -125,6 +130,12 @@ class TermDocIterator : public DocIterator {
   rocksdb::ColumnFamilyHandle *term_freq_cf_{nullptr};
   rocksdb::ColumnFamilyHandle *doc_len_cf_{nullptr};
   std::atomic<int> *cf_counter_{nullptr};
+
+  // Optional scoring payloads for completed ranges of a writable posting.
+  rocksdb::ColumnFamilyHandle *score_runs_cf_{nullptr};
+  uint64_t score_run_end_{0};
+  uint32_t score_run_start_{NO_MORE_DOCS};
+  bool score_run_loaded_{false};
 
   // BitPacked mode state
   rocksdb::PinnableSlice packed_data_;  // owns the serialized data (zero-copy)

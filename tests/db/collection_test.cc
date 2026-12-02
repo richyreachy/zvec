@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -49,6 +50,7 @@
 #include "db/collection_query_internal.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/index/column/fts_column/fts_utils.h"
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
 #include "index/utils/utils.h"
@@ -7613,6 +7615,71 @@ TEST_F(CollectionTest, Feature_FtsOptimizeAcceptsGlobalDocIdGaps) {
 
   ASSERT_TRUE(col->destroy().ok());
 }
+
+#if DISKANN_SUPPORTED
+TEST_F(CollectionTest, WritableDiskAnnFtsCheckpointCrud) {
+  CollectionSchema schema("writable_fts");
+  schema.add_field(std::make_shared<FieldSchema>(
+      "content", DataType::STRING, false, std::make_shared<FtsIndexParams>()));
+  schema.add_field(std::make_shared<FieldSchema>(
+      "embedding", DataType::VECTOR_FP32, 4, false,
+      std::make_shared<DiskAnnIndexParams>(MetricType::L2)));
+  CollectionOptions options{false, true};
+  auto opened = Collection::CreateAndOpen(col_path, schema, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = std::move(opened.value());
+  auto doc = [](uint32_t id, const std::string &text) {
+    Doc item;
+    item.set_pk(std::to_string(id));
+    item.set<std::string>("content", text);
+    item.set<std::vector<float>>("embedding", {1, 2, 3, 4});
+    return item;
+  };
+  auto matches = [&]() {
+    SearchQuery query;
+    query.target_.field_name_ = "content";
+    query.topk_ = 30;
+    FtsClause clause;
+    clause.query_string_ = "needle";
+    query.target_.clause_ = clause;
+    std::map<std::string, float> scores;
+    auto hits = col->query(query);
+    EXPECT_TRUE(hits.has_value());
+    if (hits)
+      for (const auto &hit : *hits) scores.emplace(hit->pk(), hit->score());
+    return scores;
+  };
+
+  for (uint32_t start = 0; start < fts::kScoreRunRows;
+       start += kMaxWriteBatchSize) {
+    std::vector<Doc> docs;
+    for (uint32_t i = start;
+         i < std::min(start + kMaxWriteBatchSize, fts::kScoreRunRows); ++i) {
+      docs.push_back(doc(i, i < 12 ? "needle needle" : "other"));
+    }
+    ASSERT_NO_FATAL_FAILURE(expect_write(col->insert(docs), docs.size()));
+  }
+  const auto initial = matches();
+  ASSERT_EQ(initial.size(), 12u);
+  ASSERT_TRUE(col->flush().ok());
+  EXPECT_EQ(matches(), initial);
+  std::vector<Doc> replacement{doc(0, "replacement")};
+  ASSERT_NO_FATAL_FAILURE(expect_write(col->upsert(replacement), 1));
+  ASSERT_NO_FATAL_FAILURE(expect_write(col->delete_({"1"}), 1));
+  std::vector<Doc> appended{doc(fts::kScoreRunRows, "needle")};
+  ASSERT_NO_FATAL_FAILURE(expect_write(col->insert(appended), 1));
+  const auto changed = matches();
+  ASSERT_EQ(changed.size(), 11u);
+  EXPECT_EQ(changed.count("0") + changed.count("1"), 0u);
+  EXPECT_EQ(changed.count(std::to_string(fts::kScoreRunRows)), 1u);
+  ASSERT_TRUE(col->flush().ok());
+  col.reset();
+  opened = Collection::Open(col_path, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  col = std::move(opened.value());
+  EXPECT_EQ(matches(), changed);
+}
+#endif
 
 TEST_F(CollectionTest, Feature_NoVectorCollection_FtsReopenWithoutOptimize) {
   FileHelper::RemoveDirectory(col_path);

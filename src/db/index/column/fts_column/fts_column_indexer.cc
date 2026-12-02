@@ -71,6 +71,24 @@ Result<void> FtsColumnIndexer::open_reader(
   max_tf_cf_ = max_tf_cf;
   doc_len_cf_ = doc_len_cf;
   stat_cf_ = stat_cf;
+  score_runs_cf_ =
+      term_freq_cf ? ctx_->get_cf(field_name + kFtsScoreRunsSuffix) : nullptr;
+  score_run_end_ = 0;
+  if (term_freq_cf && score_runs_cf_) {
+    std::string end;
+    auto s = ctx_->db_->Get(ctx_->read_opts_, score_runs_cf_, "", &end);
+    if (!s.ok() && !s.IsNotFound()) {
+      return tl::make_unexpected(Status::InternalError(s.ToString()));
+    }
+    if (end.size() == sizeof(uint64_t) + sizeof(uint32_t) &&
+        decode_uint32_big_endian(end.data() + sizeof(uint64_t)) ==
+            term_freq_cf->GetID()) {
+      const auto rows = decode_uint64_value(end.data());
+      if (rows <= uint64_t{UINT32_MAX} + 1 && rows % kScoreRunRows == 0) {
+        score_run_end_ = rows;
+      }
+    }
+  }
 
   scorer_ = std::make_shared<BM25Scorer>(bm25_params);
 
@@ -160,6 +178,8 @@ Result<void> FtsColumnIndexer::close() {
   max_tf_cf_.store(nullptr, std::memory_order_release);
   doc_len_cf_.store(nullptr, std::memory_order_release);
   stat_cf_ = nullptr;
+  score_run_end_ = 0;
+  score_runs_cf_ = nullptr;
   scorer_.reset();
 
   opened_.store(false);
@@ -268,6 +288,7 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
 // ============================================================
 
 void FtsColumnIndexer::reset_side_cfs() {
+  score_run_end_ = 0;
   cf_dropped_.store(true);
   while (cf_counter_.load() > 0) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -359,9 +380,14 @@ Result<DocIteratorPtr> FtsColumnIndexer::create_term_iterator_from_raw(
     }
   }
 
-  return std::make_unique<TermDocIterator>(term, bitmap, df, scorer_,
-                                           max_score_val, ctx_, term_freq_cf,
-                                           doc_len_cf, cf_counter, boost);
+  auto iter = std::make_unique<TermDocIterator>(
+      term, bitmap, df, scorer_, max_score_val, ctx_, term_freq_cf, doc_len_cf,
+      cf_counter, boost);
+  const auto prefix_end = score_run_end_.load();
+  if (term_freq_cf && prefix_end && df >= kMinScoreRunPostings) {
+    iter->set_score_runs(score_runs_cf_, prefix_end);
+  }
+  return iter;
 }
 
 Result<DocIteratorPtr> FtsColumnIndexer::build_term_iterator(
@@ -636,6 +662,10 @@ Result<void> FtsColumnIndexer::insert(uint64_t seg_doc_id,
 
   // Store seg_doc_id in RocksDB directly, similar to invert indexer
   const uint32_t doc_id_32 = static_cast<uint32_t>(seg_doc_id);
+  if (doc_id_32 < score_run_end_.load()) {
+    auto status = invalidate_scores(doc_id_32);
+    if (!status.ok()) return tl::make_unexpected(status);
+  }
 
   // Pre-serialize a single-element Roaring Bitmap for this doc_id once,
   // reused across all terms to avoid repeated create/serialize/free overhead.
