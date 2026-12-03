@@ -216,8 +216,13 @@ thread_local static std::array<core::IndexContext::Pointer,
 
 
 bool Index::init_context() {
-  context_index_ = (magic_enum::enum_integer(param_.index_type) - 1) * 2 +
-                   static_cast<size_t>(is_sparse_);
+  if (param_.index_type == IndexType::kQuantizedGraph) {
+    thread_local std::weak_ptr<core::IndexStreamer> owner;
+    if (owner.lock() != streamer_) {
+      context_list[context_index_].reset();
+      owner = streamer_;
+    }
+  }
   if (context_list[context_index_] == nullptr) {
     if ((context_list[context_index_] = streamer_->create_context()) ==
         nullptr) {
@@ -317,6 +322,9 @@ uint32_t Index::get_doc_count() const {
   }
   if (is_sparse_) {
     return streamer_->create_sparse_provider()->count();
+  }
+  if (param_.index_type == IndexType::kQuantizedGraph) {
+    return streamer_->stats().loaded_count();
   }
   return streamer_->create_provider()->count();
 }
@@ -579,6 +587,8 @@ int Index::init(const BaseIndexParam &param) {
   }
 
   is_sparse_ = param.is_sparse;
+  context_index_ = (magic_enum::enum_integer(param_.index_type) - 1) * 2 +
+                   static_cast<size_t>(is_sparse_);
   is_huge_page_ = param.is_huge_page;
 
   proxima_index_meta_.set_meta(param.data_type, param.dimension);
@@ -624,9 +634,10 @@ int Index::init(const BaseIndexParam &param) {
 
 
 int Index::open_streamer(const StorageOptions &options) {
-  if (!pending_quantizer_training_ &&
-      (!streamer_ || streamer_->open(storage_, options.read_only) != 0)) {
-    return core::IndexError_Runtime;
+  if (!pending_quantizer_training_) {
+    if (!streamer_) return core::IndexError_Runtime;
+    const int ret = streamer_->open(storage_, options.read_only);
+    if (ret != 0) return ret;
   }
   return finish_streamer_open(options);
 }
@@ -696,6 +707,14 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
   int ret = storage_options.type == StorageOptions::StorageType::kBufferPool
                 ? storage_->open(file_path, open_options)
                 : storage_->open(file_path, storage_options.create_new);
+  if (ret == core::IndexError_Unsupported && storage_options.read_only &&
+      storage_options.type == StorageOptions::StorageType::kBufferPool) {
+    storage_ = core::IndexFactory::CreateStorage("BufferReadStorage");
+    if (!storage_) return core::IndexError_Runtime;
+    ret = storage_->init(storage_params);
+    if (ret == 0) ret = storage_->open(file_path, false);
+  }
+
   if (ret != 0) {
     LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path.c_str(),
               core::IndexError::What(ret));
@@ -797,7 +816,6 @@ int Index::close() {
   // alive until another IVF search or thread exit.
   if (context_index_ < context_list.size()) {
     context_list[context_index_].reset();
-    context_index_ = std::numeric_limits<size_t>::max();
   }
   if (diskann_contexts_) {
     std::lock_guard<std::mutex> lock(diskann_contexts_->mutex);

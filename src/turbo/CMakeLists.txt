@@ -1,3 +1,17 @@
+# Copyright 2026-present the zvec project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 include(${PROJECT_ROOT_DIR}/cmake/bazel.cmake)
 include(${PROJECT_ROOT_DIR}/cmake/option.cmake)
 include(CheckCXXSourceCompiles)
@@ -88,6 +102,14 @@ if(NOT IOS AND NOT MSVC AND (AUTO_DETECT_ARCH OR ANDROID) AND
 endif()
 
 file(GLOB_RECURSE ALL_SRCS *.cc *.c *.h)
+
+# Preserve the reference scanner's rounding boundaries in the fused scorer.
+# These options supplement the per-source SIMD architecture flags below.
+if(NOT MSVC)
+  set_property(SOURCE
+    distance/avx512/quantized_graph/quantized_graph_kernels_avx512.cc
+    APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+endif()
 
 # Match the platform gate used by the dedicated RaBitQ indexes.
 if(NOT RABITQ_SUPPORTED)
@@ -301,6 +323,18 @@ if(NOT MSVC AND _TURBO_TARGET_ARCH STREQUAL "arm64" AND
    (NOT CMAKE_OSX_ARCHITECTURES OR CMAKE_OSX_ARCHITECTURES STREQUAL "arm64"))
     set_source_files_properties(distance/neon/interleaved_many_to_many.cc
         PROPERTIES COMPILE_FLAGS "-march=armv8-a")
+endif()
+
+set(_qg_native_source
+  "${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512_vnni/quantized_graph/quantized_graph_kernels.cc")
+if(ZVEC_QUANTIZED_GRAPH_SUPPORTED)
+  set_source_files_properties(${_qg_native_source} PROPERTIES
+    COMPILE_FLAGS "-march=x86-64"
+    COMPILE_OPTIONS "${ZVEC_QG_SEARCH_FLAGS}")
+  set_source_files_properties(quantized_graph/quantized_graph_dispatch.cc
+    PROPERTIES COMPILE_FLAGS "-march=x86-64")
+else()
+  list(REMOVE_ITEM ALL_SRCS ${_qg_native_source})
 endif()
 
 set(ZVEC_TURBO_DEFS)
