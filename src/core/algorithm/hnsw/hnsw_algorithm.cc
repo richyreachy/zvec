@@ -479,7 +479,10 @@ void fast_search_neighbors_buffer(const EntityType &entity, HeapType &pool,
 // arbitrary levels, filters, and MemoryBlock types (BufferPool/Mmap).
 // Also updates entry_point/dist for next-level continuation.
 // ============================================================================
-template <typename EntityType, typename MemBlockType, typename FilterFn>
+// Dispatch refinement once so ordinary filtered searches and construction do
+// not pay for RaBitQ checks in the per-neighbor traversal loop.
+template <bool Refine, typename EntityType, typename MemBlockType,
+          typename FilterFn>
 void dual_heap_search_neighbors(const EntityType &entity, level_t level,
                                 node_id_t *entry_point, dist_t *dist,
                                 TopkHeap &topk, HnswContext *ctx,
@@ -602,7 +605,7 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
       }
     }
 
-    if (!dc.has_refinement()) {
+    if constexpr (!Refine) {
       dc.batch_dist(neighbor_vecs.data(), size, dists.data(),
                     has_extra_values ? neighbor_extra_values.data() : nullptr);
     }
@@ -611,7 +614,7 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
     for (uint32_t i = 0; i < size; ++i) {
       node_id_t node = neighbor_ids[i];
       dist_t cur_dist;
-      if (dc.has_refinement()) {
+      if constexpr (Refine) {
         float lower;
         dc.estimate(neighbor_vecs[i], &lower);
         if (ailego_unlikely(dc.error())) return;
@@ -627,7 +630,7 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
 
       // Match HNSW-RaBitQ: a candidate passing the bound may still extend the
       // traversal even when its full estimate cannot improve the result heap.
-      if (dc.has_refinement() || (!topk.full()) || cur_dist < topk[0].second) {
+      if (Refine || (!topk.full()) || cur_dist < topk[0].second) {
         candidates.emplace(node, cur_dist);
         // update entry_point for next level scan
         if (cur_dist < *dist) {
@@ -655,9 +658,15 @@ void HnswAlgorithm<EntityType>::search_neighbors(level_t level,
   HnswDistCalculator &dc = ctx->dist_calculator();
 
   auto run_with_filter = [&](auto &&filter) {
-    dual_heap_search_neighbors<EntityType, MemBlockType>(
-        entity, level, entry_point, dist, topk, ctx, dc,
-        std::forward<decltype(filter)>(filter), lock_pool_.data(), kLockMask);
+    if (dc.has_refinement()) {
+      dual_heap_search_neighbors<true, EntityType, MemBlockType>(
+          entity, level, entry_point, dist, topk, ctx, dc,
+          std::forward<decltype(filter)>(filter), lock_pool_.data(), kLockMask);
+    } else {
+      dual_heap_search_neighbors<false, EntityType, MemBlockType>(
+          entity, level, entry_point, dist, topk, ctx, dc,
+          std::forward<decltype(filter)>(filter), lock_pool_.data(), kLockMask);
+    }
   };
 
   if (ctx->filter().is_valid()) {
