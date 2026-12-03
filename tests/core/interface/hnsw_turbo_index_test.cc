@@ -2561,13 +2561,28 @@ TEST(HnswTurboRabitq, ScreensDuringTraversalAndClearsRefinementForBuild) {
       HNSWQueryParamBuilder().with_topk(kTopK).with_ef_search(100).build();
   query_param->filter = std::make_shared<IndexFilter>();
   query_param->filter->set([](uint64_t key) { return key % 2 == 0; });
-  SearchResult filtered;
+  for (int mode :
+       {zvec::core::VisitFilter::BitMap, zvec::core::VisitFilter::ByteMap,
+        zvec::core::VisitFilter::BloomFilter}) {
+    SCOPED_TRACE(mode);
+    ASSERT_EQ(0, index.context()->visit_filter().init(
+                     mode, vectors.size() + 1, vectors.size() + 1, 1e-7f));
+    SearchResult filtered;
+    ASSERT_EQ(0, index.search(VectorData{DenseVector{vectors[37].data()}},
+                              query_param, &filtered));
+    EXPECT_EQ(kTopK, filtered.doc_list_.size());
+    for (const auto &doc : filtered.doc_list_) EXPECT_EQ(1u, doc.key() % 2);
+    EXPECT_TRUE(index.context()->dist_calculator().has_refinement());
+    EXPECT_GT(index.context()->dist_calculator().refinement_count(), 0u);
+  }
+  query_param->filter->set([](uint64_t) { return true; });
+  SearchResult excluded;
   ASSERT_EQ(0, index.search(VectorData{DenseVector{vectors[37].data()}},
-                            query_param, &filtered));
-  EXPECT_EQ(kTopK, filtered.doc_list_.size());
-  for (const auto &doc : filtered.doc_list_) EXPECT_EQ(1u, doc.key() % 2);
+                            query_param, &excluded));
+  EXPECT_TRUE(excluded.doc_list_.empty());
   EXPECT_TRUE(index.context()->dist_calculator().has_refinement());
   EXPECT_GT(index.context()->dist_calculator().refinement_count(), 0u);
+  EXPECT_EQ(0u, index.context()->dist_calculator().bound_pruned_count());
   query_param->filter.reset();
   query_param->group_by_param = std::make_shared<GroupByParam>();
   query_param->group_by_param->group_count = 3;

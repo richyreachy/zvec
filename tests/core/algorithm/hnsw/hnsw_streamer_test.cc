@@ -1691,6 +1691,76 @@ TEST_F(HnswStreamerTest, TestFilter) {
   ASSERT_EQ(98, results3[2].key());
 }
 
+TEST_F(HnswStreamerTest, TestFilteredVisitModesAfterReadOnlyReopen) {
+  const std::string path = dir_ + "FilteredVisitModes.index";
+  ailego::Params params;
+  params.set(PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT, 16U);
+  params.set(PARAM_HNSW_STREAMER_EF, 200U);
+  params.set(PARAM_HNSW_STREAMER_BRUTE_FORCE_THRESHOLD, 1U);
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init(ailego::Params{}));
+  ASSERT_EQ(0, storage->open(path, true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  NumericalVector<float> vector(dim);
+  for (uint32_t id = 0; id < 512; ++id) {
+    std::fill(vector.begin(), vector.end(), static_cast<float>(id));
+    ASSERT_EQ(0, streamer->add_impl(id, vector.data(), qmeta, context));
+  }
+  std::fill(vector.begin(), vector.end(), 100.1f);
+
+  for (bool read_only : {false, true}) {
+    SCOPED_TRACE(read_only);
+    if (read_only) {
+      auto reader = IndexFactory::CreateStorage("MMapFileReadStorage");
+      ASSERT_NE(nullptr, reader);
+      ASSERT_EQ(0, reader->init(ailego::Params{}));
+      ASSERT_EQ(0, reader->open(path, false));
+      ASSERT_EQ(0, streamer->open(reader, true));
+    }
+    context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    context->set_topk(10);
+    // A predicate plus a tombstone excludes the unfiltered nearest neighbors.
+    context->set_filter(
+        [](uint64_t key) { return key % 2 == 0 || key == 101; });
+    ASSERT_EQ(0, streamer->search_bf_impl(vector.data(), qmeta, context));
+    const auto expected = context->result();
+    ASSERT_EQ(10u, expected.size());
+    auto *hnsw_context = dynamic_cast<HnswContext *>(context.get());
+    ASSERT_NE(nullptr, hnsw_context);
+    hnsw_context->check_need_adjuct_ctx();
+    for (int mode : {VisitFilter::BitMap, VisitFilter::ByteMap,
+                     VisitFilter::BloomFilter}) {
+      SCOPED_TRACE(mode);
+      ASSERT_EQ(0, hnsw_context->visit_filter().init(mode, 1024, 1024, 1e-7f));
+      ASSERT_EQ(0, streamer->search_impl(vector.data(), qmeta, context));
+      const auto &actual = context->result();
+      ASSERT_EQ(expected.size(), actual.size());
+      for (size_t i = 0; i < actual.size(); ++i) {
+        EXPECT_EQ(expected[i].key(), actual[i].key());
+        EXPECT_FLOAT_EQ(expected[i].score(), actual[i].score());
+      }
+    }
+    // A filter can keep the result heap empty throughout traversal.
+    context->set_filter([](uint64_t) { return true; });
+    ASSERT_EQ(0, streamer->search_impl(vector.data(), qmeta, context));
+    EXPECT_TRUE(context->result().empty());
+    ASSERT_EQ(0, hnsw_context->visit_filter().init(-1, 1024, 1024, 1e-7f));
+    EXPECT_EQ(IndexError_Runtime,
+              streamer->search_impl(vector.data(), qmeta, context));
+    if (!read_only) {
+      ASSERT_EQ(0, streamer->flush(0));
+    }
+    ASSERT_EQ(0, streamer->close());
+  }
+}
+
 TEST_F(HnswStreamerTest, TestMaxIndexSize) {
   GTEST_SKIP();
   IndexStreamer::Pointer streamer =

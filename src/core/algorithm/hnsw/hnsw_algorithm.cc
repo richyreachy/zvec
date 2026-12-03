@@ -482,12 +482,13 @@ void fast_search_neighbors_buffer(const EntityType &entity, HeapType &pool,
 // Dispatch refinement once so ordinary filtered searches and construction do
 // not pay for RaBitQ checks in the per-neighbor traversal loop.
 template <bool Refine, typename EntityType, typename MemBlockType,
-          typename FilterFn>
+          typename Visit, typename FilterFn>
 void dual_heap_search_neighbors(const EntityType &entity, level_t level,
                                 node_id_t *entry_point, dist_t *dist,
                                 TopkHeap &topk, HnswContext *ctx,
-                                HnswDistCalculator &dc, FilterFn &&filter,
-                                std::mutex *node_locks, uint32_t lock_mask) {
+                                HnswDistCalculator &dc, Visit visit,
+                                FilterFn &&filter, std::mutex *node_locks,
+                                uint32_t lock_mask) {
   const uint32_t prefetch_offset = ctx->po();
   const size_t vector_lines = ailego_cache_line_count(entity.vector_size());
   const uint32_t prefetch_lines =
@@ -509,7 +510,6 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
     provider_vec_blocks.reserve(buf_capacity);
   }
 
-  VisitFilter &visit = ctx->visit_filter();
   CandidateHeap &candidates = ctx->candidates();
 
   candidates.clear();
@@ -520,12 +520,16 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
   }
 
   candidates.emplace(*entry_point, *dist);
+  // Only accepting a result can change fullness or the pruning bound.
+  // Keep these local across rejected neighbors and distance callbacks.
+  bool topk_full = topk.full();
+  dist_t topk_bound = topk_full ? topk[0].second : 0;
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
     auto top = candidates.begin();
     node_id_t main_node = top->first;
     dist_t main_dist = top->second;
 
-    if (topk.full() && main_dist > topk[0].second) {
+    if (topk_full && main_dist > topk_bound) {
       break;
     }
 
@@ -618,7 +622,7 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
         float lower;
         dc.estimate(neighbor_vecs[i], &lower);
         if (ailego_unlikely(dc.error())) return;
-        if (topk.full() && lower >= topk[0].second) {
+        if (topk_full && lower >= topk_bound) {
           dc.note_bound_pruned();
           continue;
         }
@@ -630,7 +634,7 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
 
       // Match HNSW-RaBitQ: a candidate passing the bound may still extend the
       // traversal even when its full estimate cannot improve the result heap.
-      if (Refine || (!topk.full()) || cur_dist < topk[0].second) {
+      if (Refine || (!topk_full) || cur_dist < topk_bound) {
         candidates.emplace(node, cur_dist);
         // update entry_point for next level scan
         if (cur_dist < *dist) {
@@ -639,6 +643,8 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
         }
         if (!filter(node)) {
           topk.emplace(node, cur_dist);
+          topk_full = topk.full();
+          if (topk_full) topk_bound = topk[0].second;
         }
       }
     }
@@ -657,25 +663,37 @@ void HnswAlgorithm<EntityType>::search_neighbors(level_t level,
   const auto &entity = static_cast<const EntityType &>(ctx->get_entity());
   HnswDistCalculator &dc = ctx->dist_calculator();
 
-  auto run_with_filter = [&](auto &&filter) {
-    if (dc.has_refinement()) {
-      dual_heap_search_neighbors<true, EntityType, MemBlockType>(
-          entity, level, entry_point, dist, topk, ctx, dc,
-          std::forward<decltype(filter)>(filter), lock_pool_.data(), kLockMask);
-    } else {
-      dual_heap_search_neighbors<false, EntityType, MemBlockType>(
-          entity, level, entry_point, dist, topk, ctx, dc,
-          std::forward<decltype(filter)>(filter), lock_pool_.data(), kLockMask);
-    }
-  };
+  // Match the fast path: choose the visited-set implementation once, not for
+  // every neighbor examined by the filtered/refinement traversal.
+  const bool dispatched =
+      dispatch_visit_filter(ctx->visit_filter(), [&](auto visit) {
+        auto run_with_filter = [&](auto &&filter) {
+          if (dc.has_refinement()) {
+            dual_heap_search_neighbors<true, EntityType, MemBlockType>(
+                entity, level, entry_point, dist, topk, ctx, dc, visit,
+                std::forward<decltype(filter)>(filter), lock_pool_.data(),
+                kLockMask);
+          } else {
+            dual_heap_search_neighbors<false, EntityType, MemBlockType>(
+                entity, level, entry_point, dist, topk, ctx, dc, visit,
+                std::forward<decltype(filter)>(filter), lock_pool_.data(),
+                kLockMask);
+          }
+        };
 
-  if (ctx->filter().is_valid()) {
-    auto filter = [&](node_id_t id) {
-      return ctx->filter()(entity.get_key_typed(id));
-    };
-    run_with_filter(filter);
-  } else {
-    run_with_filter([](node_id_t) { return false; });
+        if (ctx->filter().is_valid()) {
+          auto filter = [&](node_id_t id) {
+            return ctx->filter()(entity.get_key_typed(id));
+          };
+          run_with_filter(filter);
+        } else {
+          run_with_filter([](node_id_t) { return false; });
+        }
+      });
+  if (ailego_unlikely(!dispatched)) {
+    LOG_ERROR("Failed to dispatch HNSW visit filter, mode %d",
+              ctx->visit_filter().get_mode());
+    dc.set_error();
   }
 }
 
