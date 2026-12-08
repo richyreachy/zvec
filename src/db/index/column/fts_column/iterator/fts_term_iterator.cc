@@ -13,7 +13,9 @@
 // limitations under the License.
 
 #include "fts_term_iterator.h"
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <roaring/roaring.h>
 #include <zvec/ailego/logger/logger.h>
 #include "../fts_utils.h"
@@ -45,6 +47,18 @@ TermDocIterator::TermDocIterator(std::string term, roaring_bitmap_t *bitmap,
   roaring_init_iterator(bitmap_, &roaring_iter_);
   cached_max_score_ = max_score_val_;
   idf_weight_ = scorer_->idf(df_);
+}
+
+void TermDocIterator::use_collection_stats(BM25ScorerPtr scorer,
+                                           uint64_t global_df) {
+  collection_stats_ = true;
+  scorer_ = std::move(scorer);
+  idf_weight_ = scorer_->idf(global_df);
+  // Stored block maxima were calculated at seal time using local IDF and
+  // average length. Use a valid bound under this query's scoring model.
+  max_score_val_ = std::nextafter(scorer_->max_score_bound(global_df) * boost_,
+                                  std::numeric_limits<float>::infinity());
+  cached_max_score_ = max_score_val_;
 }
 
 TermDocIterator::~TermDocIterator() {
@@ -181,7 +195,8 @@ DocIterator::BlockMaxInfo TermDocIterator::block_max_info_for(
     auto info = bp_iter_.block_max_info_for(target);
     // Apply boost so the upper bound matches score() (which multiplies by
     // boost_) and stays consistent with max_score_val_ for WAND pivoting.
-    return {info.block_max_score * boost_, info.block_last_doc};
+    return {collection_stats_ ? max_score_val_ : info.block_max_score * boost_,
+            info.block_last_doc};
   }
   // Roaring mode: fall back to global max_score (already boosted in ctor),
   // no block structure available.

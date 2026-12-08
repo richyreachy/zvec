@@ -61,6 +61,8 @@ class TermDocIterator : public DocIterator {
     score_run_end_ = end;
   }
 
+  void use_collection_stats(BM25ScorerPtr scorer, uint64_t global_df);
+
   ~TermDocIterator() override;
 
   /*! BitPacked mode constructor.
@@ -120,7 +122,8 @@ class TermDocIterator : public DocIterator {
   BM25ScorerPtr scorer_;
   float max_score_val_;
   float idf_weight_{0.0f};  // Pre-computed IDF to avoid log() per score()
-  float boost_{1.0f};       // Per-term boost (collapsed from repeated terms)
+  bool collection_stats_{false};
+  float boost_{1.0f};  // Per-term boost (collapsed from repeated terms)
 
   // Roaring mode state (owns the bitmap; iterator is stack-allocated)
   roaring_bitmap_t *bitmap_{nullptr};

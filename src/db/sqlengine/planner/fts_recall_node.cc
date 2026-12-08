@@ -23,8 +23,10 @@ namespace cp = arrow::compute;
 namespace zvec::sqlengine {
 
 FtsRecallNode::FtsRecallNode(Segment::Ptr segment, QueryInfo::Ptr query_info,
-                             DocFilter::Ptr doc_filter, int batch_size)
-    : segment_(std::move(segment)),
+                             DocFilter::Ptr doc_filter, int batch_size,
+                             fts::CollectionBM25StatsPtr stats)
+    : collection_stats_(std::move(stats)),
+      segment_(std::move(segment)),
       query_info_(std::move(query_info)),
       doc_filter_(std::move(doc_filter)),
       fetched_columns_(query_info_->get_all_fetched_scalar_field_names()),
@@ -120,6 +122,7 @@ Result<FtsIndexResults::Ptr> FtsRecallNode::prepare() {
   }
 
   fts::FtsQueryParams params;
+  params.collection_stats = collection_stats_;
   params.topk = query_info_->query_topn();
   // Brute-force path: get_bf_by_keys_and_update also clears invert_filter_
   // when it returns ids, so the filter set below won't double-check them.

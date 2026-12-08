@@ -15,12 +15,16 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 #include "db/index/common/index_filter.h"
 
 namespace zvec::fts {
+
+struct CollectionBM25Stats;
+using CollectionBM25StatsPtr = std::shared_ptr<const CollectionBM25Stats>;
 
 /*! FTS query parameters passed to FtsColumnIndexer::search(). */
 struct FtsQueryParams {
@@ -34,6 +38,7 @@ struct FtsQueryParams {
   // DocFilter::get_bf_by_keys_and_update when an invert result is highly
   // selective.
   std::optional<std::vector<uint64_t>> candidate_ids;
+  CollectionBM25StatsPtr collection_stats;
 };
 
 /*! Per-segment statistics needed by the FTS reducer for doc_id remapping.

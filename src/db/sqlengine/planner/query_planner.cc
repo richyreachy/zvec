@@ -367,6 +367,25 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
   // optimize plan by instrument query info condition, eg adjust invert cond
   Optimizer::Ptr optimizer =
       InvertCondOptimizer::CreateInvertCondOptimizer(schema_);
+  fts::CollectionBM25StatsPtr collection_stats;
+  if (has_fts && segments.size() > 1) {
+    const auto &cond = *query_info->fts_cond_info();
+    std::vector<fts::FtsColumnIndexerPtr> indexers;
+    for (const auto &segment : segments) {
+      auto indexer = segment->get_fts_indexer(cond.field_name);
+      if (!indexer) {
+        return tl::make_unexpected(
+            Status::NotFound("FTS indexer not found: ", cond.field_name));
+      }
+      if (indexer->total_docs() != 0) indexers.push_back(std::move(indexer));
+    }
+    if (indexers.size() > 1) {
+      auto stats =
+          fts::FtsColumnIndexer::collection_stats(indexers, *cond.fts_ast);
+      if (!stats) return tl::make_unexpected(stats.error());
+      collection_stats = std::move(stats.value());
+    }
+  }
   int num_segments = segments.size();
   std::vector<PlanInfo::Ptr> segment_plans(segments.size());
   for (int idx = 0; idx < num_segments; ++idx) {
@@ -414,7 +433,8 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
                              std::move(forward_filter), single_stage_search);
     } else if (segment_query_info->fts_cond_info()) {
       seg_plan = fts_scan(segment, std::move(segment_query_info),
-                          std::move(forward_filter), single_stage_search);
+                          std::move(forward_filter), single_stage_search,
+                          collection_stats);
     } else if (segment_query_info->invert_cond()) {
       seg_plan = invert_scan(segment, std::move(segment_query_info),
                              std::move(forward_filter));
@@ -644,14 +664,15 @@ Result<PlanInfo::Ptr> QueryPlanner::invert_scan(
 Result<PlanInfo::Ptr> QueryPlanner::fts_scan(
     Segment::Ptr seg, QueryInfo::Ptr query_info,
     std::unique_ptr<arrow::compute::Expression> forward_filter,
-    bool single_stage_search) {
+    bool single_stage_search, fts::CollectionBM25StatsPtr stats) {
   auto doc_filter =
       build_doc_filter(seg, query_info, forward_filter, single_stage_search);
 
   auto topn = query_info->query_topn();
   int batch_size = get_batch_size(*query_info, false);
   auto recall_node = std::make_shared<FtsRecallNode>(
-      std::move(seg), std::move(query_info), std::move(doc_filter), batch_size);
+      std::move(seg), std::move(query_info), std::move(doc_filter), batch_size,
+      std::move(stats));
 
   auto source_node_options =
       arrow::acero::SourceNodeOptions{recall_node->schema(), recall_node->gen(),
