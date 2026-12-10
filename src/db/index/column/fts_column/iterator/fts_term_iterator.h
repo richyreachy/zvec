@@ -56,6 +56,13 @@ class TermDocIterator : public DocIterator {
                   rocksdb::ColumnFamilyHandle *doc_len_cf,
                   std::atomic<int> *cf_counter, float boost = 1.0f);
 
+  void set_score_runs(rocksdb::ColumnFamilyHandle *cf, uint64_t end) {
+    score_runs_cf_ = cf;
+    score_run_end_ = end;
+  }
+
+  void use_collection_stats(BM25ScorerPtr scorer, uint64_t global_df);
+
   ~TermDocIterator() override;
 
   /*! BitPacked mode constructor.
@@ -115,7 +122,8 @@ class TermDocIterator : public DocIterator {
   BM25ScorerPtr scorer_;
   float max_score_val_;
   float idf_weight_{0.0f};  // Pre-computed IDF to avoid log() per score()
-  float boost_{1.0f};       // Per-term boost (collapsed from repeated terms)
+  bool collection_stats_{false};
+  float boost_{1.0f};  // Per-term boost (collapsed from repeated terms)
 
   // Roaring mode state (owns the bitmap; iterator is stack-allocated)
   roaring_bitmap_t *bitmap_{nullptr};
@@ -125,6 +133,12 @@ class TermDocIterator : public DocIterator {
   rocksdb::ColumnFamilyHandle *term_freq_cf_{nullptr};
   rocksdb::ColumnFamilyHandle *doc_len_cf_{nullptr};
   std::atomic<int> *cf_counter_{nullptr};
+
+  // Optional scoring payloads for completed ranges of a writable posting.
+  rocksdb::ColumnFamilyHandle *score_runs_cf_{nullptr};
+  uint64_t score_run_end_{0};
+  uint32_t score_run_start_{NO_MORE_DOCS};
+  bool score_run_loaded_{false};
 
   // BitPacked mode state
   rocksdb::PinnableSlice packed_data_;  // owns the serialized data (zero-copy)

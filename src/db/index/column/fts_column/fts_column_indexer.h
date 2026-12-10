@@ -19,6 +19,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
@@ -31,6 +32,13 @@
 
 
 namespace zvec::fts {
+
+// A query uses the same document frequencies and length normalization in every
+// segment. Only terms present in this query are collected.
+struct CollectionBM25Stats {
+  std::unordered_map<std::string, uint64_t> frequencies;
+  BM25ScorerPtr scorer;
+};
 
 /*! Single document in FTS query results.
  *
@@ -124,6 +132,10 @@ class FtsColumnIndexer {
   Result<std::vector<FtsResult>> search(
       const FtsAstNode &ast, const FtsQueryParams &query_params) const;
 
+  static Result<CollectionBM25StatsPtr> collection_stats(
+      const std::vector<std::shared_ptr<FtsColumnIndexer>> &indexers,
+      const FtsAstNode &ast);
+
   /*! Atomically reset $TF/$MAX_TF/$DOC_LEN CF pointers to nullptr.
    *  Called before dropping these CFs so that concurrent search() calls
    *  on the Roaring path gracefully degrade (return default tf=1/doc_len=1).
@@ -170,6 +182,9 @@ class FtsColumnIndexer {
    */
   Result<void> convert_postings_to_bitpacked();
 
+  // Called with the segment write lock, like seal. Publish only complete runs.
+  Status checkpoint_scores(uint64_t row_count);
+
   uint64_t total_docs() const {
     return total_docs_.load(std::memory_order_relaxed);
   }
@@ -191,19 +206,25 @@ class FtsColumnIndexer {
 
  private:
   // --- Iterator tree construction (search internals) ---
-  Result<DocIteratorPtr> build_iterator(const FtsAstNode &node) const;
-  Result<DocIteratorPtr> build_term_iterator(const TermNode &term_node) const;
+  Result<DocIteratorPtr> build_iterator(const FtsAstNode &node,
+                                        const CollectionBM25Stats *stats) const;
+  Result<DocIteratorPtr> build_term_iterator(
+      const TermNode &term_node, const CollectionBM25Stats *stats) const;
   Result<DocIteratorPtr> build_phrase_iterator(
-      const PhraseNode &phrase_node) const;
-  Result<DocIteratorPtr> build_and_iterator(const AndNode &and_node) const;
-  Result<DocIteratorPtr> build_or_iterator(const OrNode &or_node) const;
+      const PhraseNode &phrase_node, const CollectionBM25Stats *stats) const;
+  Result<DocIteratorPtr> build_and_iterator(
+      const AndNode &and_node, const CollectionBM25Stats *stats) const;
+  Result<DocIteratorPtr> build_or_iterator(
+      const OrNode &or_node, const CollectionBM25Stats *stats) const;
   Result<DocIteratorPtr> create_term_iterator_from_raw(
-      const std::string &term, rocksdb::PinnableSlice raw_data,
-      float boost = 1.0f) const;
+      const std::string &term, rocksdb::PinnableSlice raw_data, float boost,
+      const CollectionBM25Stats *stats) const;
   std::vector<rocksdb::PinnableSlice> batch_get_postings(
       const std::vector<rocksdb::Slice> &terms) const;
 
   // --- Write helpers ---
+  Status invalidate_scores(uint32_t doc_id);
+
   static void encode_varint(uint32_t value, std::string *output);
   static std::string encode_positions(const std::vector<uint32_t> &positions);
 
@@ -225,6 +246,8 @@ class FtsColumnIndexer {
   mutable std::atomic<int> cf_counter_{0};
   std::atomic<bool> cf_dropped_{false};
   rocksdb::ColumnFamilyHandle *stat_cf_{nullptr};
+  rocksdb::ColumnFamilyHandle *score_runs_cf_{nullptr};
+  std::atomic<uint64_t> score_run_end_{0};
 
   // Minimum doc length observed so far. Used as a (loose) lower bound on
   // doc_len when computing the WAND max_score for Roaring-format postings.

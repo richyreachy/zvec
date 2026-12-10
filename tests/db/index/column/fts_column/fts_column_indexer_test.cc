@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -31,6 +32,7 @@
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/fts_column/fts_pipeline.h"
 #include "db/index/column/fts_column/fts_rocksdb_merge.h"
+#include "db/index/column/fts_column/fts_utils.h"
 #include "db/index/column/fts_column/parser/fts_query_parser.h"
 #include "db/index/column/fts_column/posting/bitpacked_posting_list.h"
 #include "db/index/column/fts_column/tokenizer/tokenizer_factory.h"
@@ -2230,6 +2232,79 @@ class FailSealStatsDB : public rocksdb::StackableDB {
   bool failed_{false};
 };
 }  // namespace
+
+TEST(FtsScoreRunsTest, PreserveLiveScoresAcrossCheckpointsReplayAndSeal) {
+  const std::string path = "./test_fts_writable_runs";
+  FileHelper::RemoveDirectory(path);
+  auto field = make_test_field_meta(
+      "text", std::make_shared<zvec::FtsIndexParams>("whitespace"));
+  auto store = FtsIndexer::CreateAndOpen(path, {field}, true);
+  ASSERT_NE(store, nullptr);
+  for (uint32_t base : {0u, kScoreRunRows}) {
+    for (uint32_t i = 0; i < 16; ++i) {
+      ASSERT_TRUE(
+          store->insert("text", base + i, i % 2 ? "key key" : "key other")
+              .ok());
+    }
+  }
+  auto results = [&]() {
+    std::vector<FtsResult> hits;
+    EXPECT_TRUE(search_ok(*store->get("text"), "key", 100, &hits));
+    std::map<uint64_t, float> scores;
+    for (const auto &hit : hits) scores.emplace(hit.doc_id, hit.score);
+    return scores;
+  };
+  auto before = results();
+  ASSERT_EQ(before.size(), 32u);
+  ASSERT_TRUE(store->checkpoint_scores(2 * kScoreRunRows - 1).ok());
+  auto *column = store->get("text").get();
+  auto *cf = column->ctx()->get_cf("text" + std::string(kFtsScoreRunsSuffix));
+  ASSERT_NE(cf, nullptr);
+  std::string packed;
+  ASSERT_TRUE(column->ctx()
+                  ->db_
+                  ->Get(column->ctx()->read_opts_, cf,
+                        make_score_run_key(0, "key"), &packed)
+                  .ok());
+  EXPECT_TRUE(
+      BitPackedPostingList::is_bitpacked_format(packed.data(), packed.size()));
+  EXPECT_TRUE(column->ctx()
+                  ->db_
+                  ->Get(column->ctx()->read_opts_, cf,
+                        make_score_run_key(kScoreRunRows, "key"), &packed)
+                  .IsNotFound());
+  EXPECT_EQ(results(), before);
+  ASSERT_TRUE(store->checkpoint_scores(2 * kScoreRunRows).ok());
+  EXPECT_EQ(results(), before);
+
+  ASSERT_TRUE(store->insert("text", 2 * kScoreRunRows, "key other other").ok());
+  ASSERT_TRUE(store->insert("text", 0, "key key key key").ok());
+  const auto after_replay = results();
+  EXPECT_EQ(after_replay.size(), 33u);
+  EXPECT_GT(after_replay.at(0), after_replay.at(1));
+  ASSERT_TRUE(store->flush().ok());
+  store.reset();
+  store = FtsIndexer::CreateAndOpen(path, {field}, false);
+  ASSERT_NE(store, nullptr);
+  EXPECT_EQ(results(), after_replay);
+  // An interrupted checkpoint can leave unpublished entries in this range.
+  auto *ctx = store->get("text")->ctx();
+  cf = ctx->get_cf("text" + std::string(kFtsScoreRunsSuffix));
+  ASSERT_NE(cf, nullptr);
+  auto obsolete = make_score_run_key(0, "obsolete");
+  ASSERT_TRUE(ctx->db_->Put(ctx->write_opts_, cf, obsolete, "old").ok());
+  ASSERT_TRUE(store->checkpoint_scores(2 * kScoreRunRows + 1).ok());
+  EXPECT_TRUE(
+      ctx->db_->Get(ctx->read_opts_, cf, obsolete, &packed).IsNotFound());
+  EXPECT_EQ(results(), after_replay);
+  ASSERT_TRUE(store->seal_all().ok());
+  EXPECT_EQ(store->get("text")->ctx()->get_cf("text" +
+                                              std::string(kFtsScoreRunsSuffix)),
+            nullptr);
+  EXPECT_EQ(results(), after_replay);
+  store.reset();
+  FileHelper::RemoveDirectory(path);
+}
 
 TEST(FtsSealStatsTest, RejectsLegacyRoaringWithoutTermFrequencies) {
   const std::string path = "./test_fts_legacy_missing_tf";

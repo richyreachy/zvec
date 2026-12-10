@@ -20,6 +20,10 @@
 
 namespace zvec::fts {
 
+// Writable score runs are keyed by the first segment-local row in the run.
+constexpr uint32_t kScoreRunRows = 8192;
+constexpr uint32_t kMinScoreRunPostings = 8;
+
 // Big-endian uint32 encoding/decoding.
 inline uint32_t decode_uint32_big_endian(const char *data) {
   return (static_cast<uint32_t>(static_cast<uint8_t>(data[0])) << 24) |
@@ -33,6 +37,15 @@ inline void encode_uint32_big_endian(uint32_t value, std::string *output) {
   output->push_back(static_cast<char>((value >> 16) & 0xFF));
   output->push_back(static_cast<char>((value >> 8) & 0xFF));
   output->push_back(static_cast<char>(value & 0xFF));
+}
+
+// Range first so an interrupted or invalidated checkpoint can replace all
+// optional scores for its row range, including terms that have disappeared.
+inline std::string make_score_run_key(uint32_t start, const std::string &term) {
+  std::string key;
+  key.reserve(sizeof(start) + term.size());
+  encode_uint32_big_endian(start, &key);
+  return key.append(term);
 }
 
 // Doc-term key: term + '\0' + doc_id (4-byte big-endian).

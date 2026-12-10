@@ -13,7 +13,9 @@
 // limitations under the License.
 
 #include "fts_term_iterator.h"
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <roaring/roaring.h>
 #include <zvec/ailego/logger/logger.h>
 #include "../fts_utils.h"
@@ -47,12 +49,25 @@ TermDocIterator::TermDocIterator(std::string term, roaring_bitmap_t *bitmap,
   idf_weight_ = scorer_->idf(df_);
 }
 
+void TermDocIterator::use_collection_stats(BM25ScorerPtr scorer,
+                                           uint64_t global_df) {
+  collection_stats_ = true;
+  scorer_ = std::move(scorer);
+  idf_weight_ = scorer_->idf(global_df);
+  // Stored block maxima were calculated at seal time using local IDF and
+  // average length. Use a valid bound under this query's scoring model.
+  max_score_val_ = std::nextafter(scorer_->max_score_bound(global_df) * boost_,
+                                  std::numeric_limits<float>::infinity());
+  cached_max_score_ = max_score_val_;
+}
+
 TermDocIterator::~TermDocIterator() {
   if (bitmap_) {
     roaring_bitmap_free(bitmap_);
     bitmap_ = nullptr;
   }
   if (cf_counter_) {
+    packed_data_.Reset();
     --*cf_counter_;
   }
 }
@@ -137,7 +152,27 @@ float TermDocIterator::score() {
     return scorer_->score_with_idf(idf_weight_, tf, dl, boost_);
   }
 
-  // Roaring mode: read from RocksDB
+  // Membership, DF and the WAND bound come from the live Roaring posting.
+  // Packed block maxima were computed before later writes and are not used.
+  if (cached_doc_id_ < score_run_end_) {
+    const uint32_t start = cached_doc_id_ - cached_doc_id_ % kScoreRunRows;
+    if (start != score_run_start_) {
+      score_run_start_ = start;
+      packed_data_.Reset();
+      auto status =
+          ctx_->db_->Get(ctx_->read_opts_, score_runs_cf_,
+                         make_score_run_key(start, term_), &packed_data_);
+      score_run_loaded_ =
+          status.ok() &&
+          bp_iter_.open(packed_data_.data(), packed_data_.size()) == 0;
+    }
+    if (score_run_loaded_ &&
+        bp_iter_.advance(cached_doc_id_) == cached_doc_id_) {
+      return scorer_->score_with_idf(idf_weight_, bp_iter_.term_freq(),
+                                     bp_iter_.doc_len(), boost_);
+    }
+  }
+  // Score the writable suffix (or a missing optional run) from its side CFs.
   const uint32_t tf = read_term_freq(cached_doc_id_);
   const uint32_t doc_len = read_doc_len(cached_doc_id_);
   return scorer_->score_with_idf(idf_weight_, tf, doc_len, boost_);
@@ -160,7 +195,8 @@ DocIterator::BlockMaxInfo TermDocIterator::block_max_info_for(
     auto info = bp_iter_.block_max_info_for(target);
     // Apply boost so the upper bound matches score() (which multiplies by
     // boost_) and stays consistent with max_score_val_ for WAND pivoting.
-    return {info.block_max_score * boost_, info.block_last_doc};
+    return {collection_stats_ ? max_score_val_ : info.block_max_score * boost_,
+            info.block_last_doc};
   }
   // Roaring mode: fall back to global max_score (already boosted in ctor),
   // no block structure available.

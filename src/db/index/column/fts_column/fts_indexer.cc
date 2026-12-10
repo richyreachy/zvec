@@ -137,6 +137,14 @@ Status FtsIndexer::flush() {
   return Status::OK();
 }
 
+Status FtsIndexer::checkpoint_scores(uint64_t row_count) {
+  for (const auto &[name, indexer] : indexers_) {
+    auto s = indexer->checkpoint_scores(row_count);
+    if (!s.ok()) return s;
+  }
+  return Status::OK();
+}
+
 Status FtsIndexer::close() {
   indexers_.clear();
   if (fts_ctx_) {
@@ -225,6 +233,10 @@ Status FtsIndexer::remove_field_indexer(const std::string &field_name) {
     indexers_.erase(it);
   }
 
+  if (fts_ctx_->get_cf(field_name + kFtsScoreRunsSuffix)) {
+    auto s = fts_ctx_->drop_cf(field_name + kFtsScoreRunsSuffix);
+    if (!s.ok()) return s;
+  }
   // Drop all CFs belonging to this field.
   fts_ctx_->drop_cf(field_name);
   fts_ctx_->drop_cf(field_name + kFtsPositionsSuffix);
@@ -316,6 +328,10 @@ Status FtsIndexer::seal(const std::string &field_name) {
     }
   }
 
+  if (fts_ctx_->get_cf(field_name + kFtsScoreRunsSuffix)) {
+    auto s = fts_ctx_->drop_cf(field_name + kFtsScoreRunsSuffix);
+    if (!s.ok()) return s;
+  }
   return Status::OK();
 }
 
@@ -349,6 +365,10 @@ Status FtsIndexer::seal_all() {
       if (auto status = fts_ctx_->drop_cf(name + suffix); !status.ok()) {
         return status;
       }
+    }
+    if (fts_ctx_->get_cf(name + kFtsScoreRunsSuffix)) {
+      auto s = fts_ctx_->drop_cf(name + kFtsScoreRunsSuffix);
+      if (!s.ok()) return s;
     }
   }
 

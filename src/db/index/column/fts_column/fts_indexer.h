@@ -48,6 +48,7 @@ class FtsIndexer {
 
   // Flush all indexers and the underlying RocksDB.
   Status flush();
+  Status checkpoint_scores(uint64_t row_count);
 
   // Close all indexers and the underlying RocksDB.
   Status close();

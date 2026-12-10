@@ -71,6 +71,24 @@ Result<void> FtsColumnIndexer::open_reader(
   max_tf_cf_ = max_tf_cf;
   doc_len_cf_ = doc_len_cf;
   stat_cf_ = stat_cf;
+  score_runs_cf_ =
+      term_freq_cf ? ctx_->get_cf(field_name + kFtsScoreRunsSuffix) : nullptr;
+  score_run_end_ = 0;
+  if (term_freq_cf && score_runs_cf_) {
+    std::string end;
+    auto s = ctx_->db_->Get(ctx_->read_opts_, score_runs_cf_, "", &end);
+    if (!s.ok() && !s.IsNotFound()) {
+      return tl::make_unexpected(Status::InternalError(s.ToString()));
+    }
+    if (end.size() == sizeof(uint64_t) + sizeof(uint32_t) &&
+        decode_uint32_big_endian(end.data() + sizeof(uint64_t)) ==
+            term_freq_cf->GetID()) {
+      const auto rows = decode_uint64_value(end.data());
+      if (rows <= uint64_t{UINT32_MAX} + 1 && rows % kScoreRunRows == 0) {
+        score_run_end_ = rows;
+      }
+    }
+  }
 
   scorer_ = std::make_shared<BM25Scorer>(bm25_params);
 
@@ -160,6 +178,8 @@ Result<void> FtsColumnIndexer::close() {
   max_tf_cf_.store(nullptr, std::memory_order_release);
   doc_len_cf_.store(nullptr, std::memory_order_release);
   stat_cf_ = nullptr;
+  score_run_end_ = 0;
+  score_runs_cf_ = nullptr;
   scorer_.reset();
 
   opened_.store(false);
@@ -169,6 +189,98 @@ Result<void> FtsColumnIndexer::close() {
 // ============================================================
 // Query entry point
 // ============================================================
+
+namespace {
+
+void collect_query_terms(const FtsAstNode &node,
+                         std::unordered_map<std::string, uint64_t> *terms) {
+  switch (node.type()) {
+    case FtsNodeType::TERM:
+      terms->emplace(static_cast<const TermNode &>(node).term, 0);
+      break;
+    case FtsNodeType::PHRASE:
+      for (const auto &term : static_cast<const PhraseNode &>(node).terms) {
+        terms->emplace(term, 0);
+      }
+      break;
+    case FtsNodeType::AND:
+    case FtsNodeType::OR: {
+      const auto &children = node.type() == FtsNodeType::AND
+                                 ? static_cast<const AndNode &>(node).children
+                                 : static_cast<const OrNode &>(node).children;
+      for (const auto &child : children) {
+        collect_query_terms(*child, terms);
+      }
+      break;
+    }
+    case FtsNodeType::EMPTY:
+      break;
+  }
+}
+
+}  // namespace
+
+Result<CollectionBM25StatsPtr> FtsColumnIndexer::collection_stats(
+    const std::vector<std::shared_ptr<FtsColumnIndexer>> &indexers,
+    const FtsAstNode &ast) {
+  if (indexers.size() < 2) return CollectionBM25StatsPtr{};
+  auto stats = std::make_shared<CollectionBM25Stats>();
+  collect_query_terms(ast, &stats->frequencies);
+  std::vector<rocksdb::Slice> keys;
+  for (const auto &entry : stats->frequencies) {
+    keys.emplace_back(entry.first);
+  }
+  uint64_t total_docs = 0;
+  uint64_t total_tokens = 0;
+  for (const auto &index : indexers) {
+    uint64_t largest_df = 0;
+    std::vector<rocksdb::PinnableSlice> values(keys.size());
+    std::vector<rocksdb::Status> statuses(keys.size());
+    if (!keys.empty()) {
+      index->ctx_->db_->MultiGet(index->ctx_->read_opts_, index->postings_cf_,
+                                 keys.size(), keys.data(), values.data(),
+                                 statuses.data());
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (statuses[i].IsNotFound()) continue;
+      if (!statuses[i].ok()) {
+        return tl::make_unexpected(Status::InternalError(
+            "Cannot read FTS document frequency: ", statuses[i].ToString()));
+      }
+      const auto &value = values[i];
+      uint64_t df;
+      if (BitPackedPostingList::is_bitpacked_format(value.data(),
+                                                    value.size())) {
+        BitPackedPostingIterator iter;
+        if (iter.open(value.data(), value.size()) != 0) {
+          return tl::make_unexpected(
+              Status::InternalError("Invalid packed FTS posting"));
+        }
+        df = iter.cost();
+      } else {
+        auto *bitmap = roaring_bitmap_portable_deserialize_safe(value.data(),
+                                                                value.size());
+        if (!bitmap) {
+          return tl::make_unexpected(
+              Status::InternalError("Invalid roaring FTS posting"));
+        }
+        df = roaring_bitmap_get_cardinality(bitmap);
+        roaring_bitmap_free(bitmap);
+      }
+      stats->frequencies.at(keys[i].ToString()) += df;
+      largest_df = std::max(largest_df, df);
+    }
+    // An append publishes postings just before its in-memory statistics.
+    // Even in that window, N and the token count must cover the observed DF.
+    const auto corpus = index->scorer_->stats();
+    total_docs += std::max(corpus.total_docs, largest_df);
+    total_tokens += std::max(corpus.total_tokens, largest_df);
+  }
+  stats->scorer =
+      std::make_shared<BM25Scorer>(indexers.front()->scorer_->params());
+  stats->scorer->update_stats(total_docs, total_tokens);
+  return CollectionBM25StatsPtr(std::move(stats));
+}
 
 Result<std::vector<FtsResult>> FtsColumnIndexer::search(
     const FtsAstNode &ast, const FtsQueryParams &query_params) const {
@@ -192,7 +304,7 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
         field_name_));
   }
 
-  auto iter_result = build_iterator(ast);
+  auto iter_result = build_iterator(ast, query_params.collection_stats.get());
   if (!iter_result.has_value()) {
     LOG_ERROR("FtsColumnIndexer::search: build_iterator failed. field[%s] %s",
               field_name_.c_str(), iter_result.error().message().c_str());
@@ -268,6 +380,7 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
 // ============================================================
 
 void FtsColumnIndexer::reset_side_cfs() {
+  score_run_end_ = 0;
   cf_dropped_.store(true);
   while (cf_counter_.load() > 0) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -282,16 +395,17 @@ void FtsColumnIndexer::reset_side_cfs() {
 // ============================================================
 
 Result<DocIteratorPtr> FtsColumnIndexer::build_iterator(
-    const FtsAstNode &node) const {
+    const FtsAstNode &node, const CollectionBM25Stats *stats) const {
   switch (node.type()) {
     case FtsNodeType::TERM:
-      return build_term_iterator(static_cast<const TermNode &>(node));
+      return build_term_iterator(static_cast<const TermNode &>(node), stats);
     case FtsNodeType::PHRASE:
-      return build_phrase_iterator(static_cast<const PhraseNode &>(node));
+      return build_phrase_iterator(static_cast<const PhraseNode &>(node),
+                                   stats);
     case FtsNodeType::AND:
-      return build_and_iterator(static_cast<const AndNode &>(node));
+      return build_and_iterator(static_cast<const AndNode &>(node), stats);
     case FtsNodeType::OR:
-      return build_or_iterator(static_cast<const OrNode &>(node));
+      return build_or_iterator(static_cast<const OrNode &>(node), stats);
     case FtsNodeType::EMPTY:
       // Null iterator reuses the existing AND/OR/search() null-handling path.
       return DocIteratorPtr{nullptr};
@@ -303,8 +417,8 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_iterator(
 }
 
 Result<DocIteratorPtr> FtsColumnIndexer::create_term_iterator_from_raw(
-    const std::string &term, rocksdb::PinnableSlice raw_data,
-    float boost) const {
+    const std::string &term, rocksdb::PinnableSlice raw_data, float boost,
+    const CollectionBM25Stats *stats) const {
   if (BitPackedPostingList::is_bitpacked_format(raw_data.data(),
                                                 raw_data.size())) {
     auto iter = std::make_unique<TermDocIterator>(term, std::move(raw_data),
@@ -312,6 +426,8 @@ Result<DocIteratorPtr> FtsColumnIndexer::create_term_iterator_from_raw(
     if (iter->cost() == 0) {
       return DocIteratorPtr{nullptr};
     }
+    if (stats)
+      iter->use_collection_stats(stats->scorer, stats->frequencies.at(term));
     return iter;
   }
 
@@ -359,13 +475,20 @@ Result<DocIteratorPtr> FtsColumnIndexer::create_term_iterator_from_raw(
     }
   }
 
-  return std::make_unique<TermDocIterator>(term, bitmap, df, scorer_,
-                                           max_score_val, ctx_, term_freq_cf,
-                                           doc_len_cf, cf_counter, boost);
+  auto iter = std::make_unique<TermDocIterator>(
+      term, bitmap, df, scorer_, max_score_val, ctx_, term_freq_cf, doc_len_cf,
+      cf_counter, boost);
+  if (stats)
+    iter->use_collection_stats(stats->scorer, stats->frequencies.at(term));
+  const auto prefix_end = score_run_end_.load();
+  if (term_freq_cf && prefix_end && df >= kMinScoreRunPostings) {
+    iter->set_score_runs(score_runs_cf_, prefix_end);
+  }
+  return iter;
 }
 
 Result<DocIteratorPtr> FtsColumnIndexer::build_term_iterator(
-    const TermNode &term_node) const {
+    const TermNode &term_node, const CollectionBM25Stats *stats) const {
   const std::string &term = term_node.term;
 
   rocksdb::PinnableSlice raw_data;
@@ -375,7 +498,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_term_iterator(
   }
 
   return create_term_iterator_from_raw(term, std::move(raw_data),
-                                       term_node.boost);
+                                       term_node.boost, stats);
 }
 
 std::vector<rocksdb::PinnableSlice> FtsColumnIndexer::batch_get_postings(
@@ -394,7 +517,7 @@ std::vector<rocksdb::PinnableSlice> FtsColumnIndexer::batch_get_postings(
 }
 
 Result<DocIteratorPtr> FtsColumnIndexer::build_phrase_iterator(
-    const PhraseNode &phrase_node) const {
+    const PhraseNode &phrase_node, const CollectionBM25Stats *stats) const {
   if (phrase_node.terms.empty()) {
     return DocIteratorPtr{nullptr};
   }
@@ -419,7 +542,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_phrase_iterator(
       return DocIteratorPtr{nullptr};
     }
     auto iter_result = create_term_iterator_from_raw(
-        terms[i], std::move(raw_postings[i]), phrase_node.boost);
+        terms[i], std::move(raw_postings[i]), phrase_node.boost, stats);
     if (!iter_result.has_value()) {
       return iter_result;
     }
@@ -441,7 +564,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_phrase_iterator(
 }
 
 Result<DocIteratorPtr> FtsColumnIndexer::build_and_iterator(
-    const AndNode &and_node) const {
+    const AndNode &and_node, const CollectionBM25Stats *stats) const {
   if (and_node.children.empty()) {
     return DocIteratorPtr{nullptr};
   }
@@ -478,7 +601,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_and_iterator(
       const auto &term_node = static_cast<const TermNode &>(*child);
       if (!raw.empty()) {
         auto iter_result = create_term_iterator_from_raw(
-            term_node.term, std::move(raw), term_node.boost);
+            term_node.term, std::move(raw), term_node.boost, stats);
         if (!iter_result.has_value()) {
           return iter_result;
         }
@@ -486,7 +609,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_and_iterator(
       }
       ++batched_cursor;
     } else {
-      auto iter_result = build_iterator(*child);
+      auto iter_result = build_iterator(*child, stats);
       if (!iter_result.has_value()) {
         return iter_result;
       }
@@ -524,7 +647,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_and_iterator(
 }
 
 Result<DocIteratorPtr> FtsColumnIndexer::build_or_iterator(
-    const OrNode &or_node) const {
+    const OrNode &or_node, const CollectionBM25Stats *stats) const {
   if (or_node.children.empty()) {
     return DocIteratorPtr{nullptr};
   }
@@ -570,7 +693,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_or_iterator(
       const auto &term_node = static_cast<const TermNode &>(*child);
       if (!raw.empty()) {
         auto iter_result = create_term_iterator_from_raw(
-            term_node.term, std::move(raw), term_node.boost);
+            term_node.term, std::move(raw), term_node.boost, stats);
         if (!iter_result.has_value()) {
           return iter_result;
         }
@@ -578,7 +701,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_or_iterator(
       }
       ++batched_cursor;
     } else {
-      auto iter_result = build_iterator(*child);
+      auto iter_result = build_iterator(*child, stats);
       if (!iter_result.has_value()) {
         return iter_result;
       }
@@ -636,6 +759,10 @@ Result<void> FtsColumnIndexer::insert(uint64_t seg_doc_id,
 
   // Store seg_doc_id in RocksDB directly, similar to invert indexer
   const uint32_t doc_id_32 = static_cast<uint32_t>(seg_doc_id);
+  if (doc_id_32 < score_run_end_.load()) {
+    auto status = invalidate_scores(doc_id_32);
+    if (!status.ok()) return tl::make_unexpected(status);
+  }
 
   // Pre-serialize a single-element Roaring Bitmap for this doc_id once,
   // reused across all terms to avoid repeated create/serialize/free overhead.

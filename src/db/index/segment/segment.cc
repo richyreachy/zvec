@@ -368,6 +368,7 @@ class SegmentImpl : public Segment,
   // FTS helpers
   Status open_fts_indexers(bool create);
   Status close_fts_indexers();
+  Status checkpoint_fts_scores();
   Status flush_fts_indexers();
   Status dump_fts_indexers();
 
@@ -1901,14 +1902,10 @@ Status SegmentImpl::create_vector_index(
       block.set_max_doc_id(meta()->max_doc_id());
       block.set_doc_count(meta()->doc_count());
       new_segment_meta->add_persisted_block(block);
-      if (vector_index_params->type() == IndexType::HNSW_RABITQ ||
-          (vector_index_params->type() == IndexType::HNSW &&
-           vector_index_params->quantize_type() == QuantizeType::RABITQ)) {
+      if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
         raw_vector_provider = vector_indexer.value()->create_index_provider();
       }
-    } else if (vector_index_params->type() == IndexType::HNSW_RABITQ ||
-               (vector_index_params->type() == IndexType::HNSW &&
-                vector_index_params->quantize_type() == QuantizeType::RABITQ)) {
+    } else if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
       raw_vector_provider =
           vector_indexers_[column][0]->create_index_provider();
     }
@@ -1916,9 +1913,9 @@ Status SegmentImpl::create_vector_index(
     auto field_with_new_index_params = std::make_shared<FieldSchema>(*field);
     field_with_new_index_params->set_index_params(index_params);
 
-    // HNSW RaBitQ needs raw vectors before graph insertion: the native path
-    // trains a reformer here; Turbo trains when opening the target streamer.
-    // IVF trains inside its builder.
+    // For HNSW_RABITQ, PrepareQuantizeField trains a reformer with
+    // raw_vector_provider. IVF_RABITQ trains inside its builder. For other
+    // quantize types, field_with_new_index_params is reused as-is.
     std::shared_ptr<FieldSchema> field_for_quantize;
     {
       auto s = SegmentHelper::PrepareQuantizeField(*field_with_new_index_params,
@@ -2414,7 +2411,7 @@ Status SegmentImpl::flush_unsafe() {
   CHECK_SEGMENT_READONLY_RETURN_STATUS;
 
   if (wal_file_ == nullptr || !wal_file_->has_record()) {
-    return Status::OK();
+    return checkpoint_fts_scores();
   }
 
   if (wal_file_) {
@@ -3212,7 +3209,8 @@ class SealedDeletionFilter final : public IndexFilter {
 
   // Requires a fixed-width uint64 column with one raw span per chunk.
   static bool Supports(const ForwardColumn &doc_ids) {
-    return doc_ids.layout() == ForwardColumn::Layout::kFixedWidth &&
+    return doc_ids.supports_typed_cpu_reads() &&
+           doc_ids.layout() == ForwardColumn::Layout::kFixedWidth &&
            doc_ids.type()->id() == arrow::Type::UINT64 &&
            doc_ids.spans().size() == doc_ids.arrays().size();
   }
@@ -4346,6 +4344,7 @@ SegmentImpl::build_persisted_read_state() const {
   auto next = std::make_shared<PersistedReadState>();
   next->owning_views = sealed;
   next->num_rows = static_cast<int64_t>(doc_ids_.size());
+  ForwardColumn::ChunkLayouts forward_layouts;
   std::map<std::vector<uint64_t>, size_t> layouts;
   size_t fetchable = 0;
   for (size_t i = 0; i < fields.size(); ++i) {
@@ -4358,8 +4357,8 @@ SegmentImpl::build_persisted_read_state() const {
                                                         fields[i]->type());
     if (sealed) {
       // Keep field errors local to projections that actually request them.
-      column.forward =
-          ForwardColumn::Make(fields[i], column.data, next->num_rows);
+      column.forward = ForwardColumn::Make(fields[i], column.data,
+                                           next->num_rows, forward_layouts);
     }
     if (!options_.read_only_ || !column.forward.ok() ||
         column.data->num_chunks() == 0 ||
@@ -4659,14 +4658,11 @@ Status SegmentImpl::load_scalar_index_blocks(bool create) {
     auto block_id = allocate_block_id();
     auto invert_path = FileHelper::MakeInvertIndexPath(path_, id(), block_id);
     auto collection_name = collection_schema_->name();
-    Status open_status;
     invert_indexers_ = InvertedIndexer::CreateAndOpen(
-        collection_name, invert_path, true, fields, options_.read_only_,
-        &open_status);
+        collection_name, invert_path, true, fields, options_.read_only_);
     if (!invert_indexers_) {
       LOG_ERROR("Failed to open scalar indexer");
-      return Status::InternalError("Failed to open scalar indexer [",
-                                   invert_path, "]: ", open_status.message());
+      return Status::InternalError("Failed to open scalar indexer");
     }
 
     // scalar index block
@@ -4681,15 +4677,11 @@ Status SegmentImpl::load_scalar_index_blocks(bool create) {
         auto invert_path =
             FileHelper::MakeInvertIndexPath(path_, id(), block_id);
         auto collection_name = collection_schema_->name();
-        Status open_status;
         invert_indexers_ = InvertedIndexer::CreateAndOpen(
-            collection_name, invert_path, false, fields, options_.read_only_,
-            &open_status);
+            collection_name, invert_path, false, fields, options_.read_only_);
         if (!invert_indexers_) {
           LOG_ERROR("Failed to open scalar indexer");
-          return Status::InternalError("Failed to open scalar indexer [",
-                                       invert_path,
-                                       "]: ", open_status.message());
+          return Status::InternalError("Failed to open scalar indexer");
         }
         return Status::OK();
       }
@@ -5324,11 +5316,24 @@ Status SegmentImpl::open_fts_indexers(bool create) {
   return Status::OK();
 }
 
+Status SegmentImpl::checkpoint_fts_scores() {
+  if (fts_indexer_) {
+    for (const auto &field : collection_schema_->vector_fields()) {
+      if (field->index_type() == IndexType::DISKANN) {
+        return fts_indexer_->checkpoint_scores(doc_ids_.size());
+      }
+    }
+  }
+  return Status::OK();
+}
+
 Status SegmentImpl::flush_fts_indexers() {
   if (!fts_indexer_) {
     return Status::OK();
   }
-  return fts_indexer_->flush();
+  auto status = fts_indexer_->flush();
+  CHECK_RETURN_STATUS(status);
+  return checkpoint_fts_scores();
 }
 
 Status SegmentImpl::close_fts_indexers() {
