@@ -180,6 +180,11 @@ int VamanaStreamer::setup_entity() {
   return ret;
 }
 
+VamanaChunkStore::Pointer VamanaStreamer::create_chunk_store(
+    IndexStreamer::Stats &stats) {
+  return VamanaChunkStore::create_default(stats);
+}
+
 int VamanaStreamer::open(IndexStorage::Pointer stg) {
   LOG_INFO("VamanaStreamer open");
 
@@ -188,17 +193,20 @@ int VamanaStreamer::open(IndexStorage::Pointer stg) {
     return IndexError_NoReady;
   }
 
+  auto chunks = create_chunk_store(stats_);
   // Create entity based on storage type
   switch (stg->memory_block_type()) {
     case IndexStorage::MemoryBlock::MBT_BUFFERPOOL: {
-      entity_ = std::make_unique<VamanaBufferPoolStreamerEntity>(stats_);
+      entity_ =
+          std::make_unique<VamanaBufferPoolStreamerEntity>(stats_, chunks);
       break;
     }
     default: {
       if (use_contiguous_memory_) {
-        entity_ = std::make_unique<VamanaContiguousStreamerEntity>(stats_);
+        entity_ =
+            std::make_unique<VamanaContiguousStreamerEntity>(stats_, chunks);
       } else {
-        entity_ = std::make_unique<VamanaMmapStreamerEntity>(stats_);
+        entity_ = std::make_unique<VamanaMmapStreamerEntity>(stats_, chunks);
       }
       break;
     }

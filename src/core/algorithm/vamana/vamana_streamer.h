@@ -121,6 +121,9 @@ class VamanaStreamer : public IndexStreamer {
   void print_debug_info() override;
 
  protected:
+  virtual VamanaChunkStore::Pointer create_chunk_store(
+      IndexStreamer::Stats &stats);
+
   VamanaStreamerEntity &graph() {
     return *entity_;
   }

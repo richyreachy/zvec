@@ -680,7 +680,7 @@ TEST_F(SegmentHelperTest, StreamingDiskAnnReusesOnlyCompatibleUnfilteredBase) {
     ASSERT_NE(storage, nullptr);
     ASSERT_EQ(0, storage->init({}));
     ASSERT_EQ(0, storage->open(path, false));
-    EXPECT_EQ(expect_reuse, storage->get("diskann.stream.v1.ids.0") != nullptr);
+    EXPECT_EQ(expect_reuse, storage->get("diskann.stream.v2.ids.0") != nullptr);
     ASSERT_EQ(0, storage->close());
 
     VectorColumnIndexer output(path, field);

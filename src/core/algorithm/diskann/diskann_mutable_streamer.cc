@@ -23,20 +23,13 @@
 #include "algorithm/hnsw_rabitq/rabitq_params.h"
 #include "algorithm/vamana/vamana_streamer.h"
 #include "turbo/quantizer/rabit_quantizer/rabit_quantizer.h"
+#include "diskann_chunk_store.h"
 #include "diskann_params.h"
 
 namespace zvec {
 namespace core {
 namespace {
-constexpr char kCodec[] = "diskann.stream.v1.rabitq";
-constexpr char kPublishedRows[] = "diskann.stream.v1.published";
 constexpr uint32_t kRowsPerPage = 4096;
-std::string page_name(size_t page) {
-  return "diskann.stream.v1.codes." + std::to_string(page);
-}
-std::string ids_name(size_t page) {
-  return "diskann.stream.v1.ids." + std::to_string(page);
-}
 
 struct IdOverride {
   uint32_t node;
@@ -98,30 +91,34 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
     read_only = read_only || stg->name() == "MMapFileReadStorage" ||
                 stg->name() == "FileReadStorage" ||
                 stg->name() == "BufferReadStorage";
-    auto metadata = stg->get(kCodec);
+    int ret = DiskAnnChunkStore::detect_layout(*stg, &layout_);
+    if (ret != 0) return ret;
+    const auto codec_name = segment_name("rabitq");
+    const auto published_name = segment_name("published");
+    auto metadata = stg->get(codec_name);
     uint32_t published = 0;
     IndexStorage::Segment::Pointer publication;
     if (!metadata) {
       if (read_only || !stg->get_all().empty()) return IndexError_InvalidFormat;
       std::string blob;
-      int ret = codec_->serialize(&blob);
+      ret = codec_->serialize(&blob);
       if (ret != 0) return ret;
-      if (stg->append(kCodec, blob.size()) != 0 ||
-          !(metadata = stg->get(kCodec)) ||
+      if (stg->append(codec_name, blob.size()) != 0 ||
+          !(metadata = stg->get(codec_name)) ||
           metadata->write(0, blob.data(), blob.size()) != blob.size() ||
           metadata->resize(blob.size()) != blob.size())
         return IndexError_WriteData;
       metadata->update_data_crc(
           ailego::Crc32c::Hash(blob.data(), blob.size(), 0));
-      if (stg->append(kPublishedRows, sizeof(published)) != 0 ||
-          !(publication = stg->get(kPublishedRows)) ||
+      if (stg->append(published_name, sizeof(published)) != 0 ||
+          !(publication = stg->get(published_name)) ||
           publication->write(0, &published, sizeof(published)) !=
               sizeof(published) ||
           publication->resize(sizeof(published)) != sizeof(published)) {
         return IndexError_WriteData;
       }
     } else {
-      publication = stg->get(kPublishedRows);
+      publication = stg->get(published_name);
       if (!publication || publication->data_size() != sizeof(published) ||
           publication->fetch(0, &published, sizeof(published)) !=
               sizeof(published)) {
@@ -139,14 +136,14 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
           codec_->quantized_datapoint_vector_length() != code_size_)
         return IndexError_InvalidFormat;
     }
-    int ret = VamanaStreamer::open(stg);
+    ret = VamanaStreamer::open(stg);
     if (ret != 0) return ret;
     if (published != graph().doc_cnt()) {
       VamanaStreamer::close();
       return IndexError_InvalidFormat;
     }
-    graph().chunk_broker().account_auxiliary_chunk(metadata);
-    graph().chunk_broker().account_auxiliary_chunk(publication);
+    chunks_->account_auxiliary_chunk(metadata);
+    chunks_->account_auxiliary_chunk(publication);
     ret = load_pages(stg, published);
     if (ret != 0) {
       VamanaStreamer::close();
@@ -173,6 +170,7 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
     id_to_node_.clear();
     node_to_id_.clear();
     storage_.reset();
+    chunks_.reset();
     return ret;
   }
   int cleanup() override {
@@ -302,6 +300,20 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
   }
 
  private:
+  VamanaChunkStore::Pointer create_chunk_store(
+      IndexStreamer::Stats &stats) override {
+    chunks_ = std::make_shared<DiskAnnChunkStore>(stats, layout_);
+    return chunks_;
+  }
+
+  std::string segment_name(const std::string &suffix) const {
+    return DiskAnnChunkStore::prefix(layout_) + suffix;
+  }
+
+  std::string page_name(const char *kind, size_t page) const {
+    return segment_name(kind) + std::to_string(page);
+  }
+
   // Graph edges and codes use dense ordinals. Only non-identity public IDs
   // need an on-disk entry. Old pages without an ID segment retain their IDs.
   int load_pages(const IndexStorage::Pointer &stg, uint32_t count) {
@@ -311,16 +323,17 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
     next_free_id_ = 0;
     for (size_t base = 0; base <= count; base += kRowsPerPage) {
       const size_t page = base / kRowsPerPage;
-      StreamPage p{stg->get(page_name(page)), stg->get(ids_name(page))};
+      StreamPage p{stg->get(page_name("codes.", page)),
+                   stg->get(page_name("ids.", page))};
       // A quota failure can leave an empty page after the last published row.
       if (!p.codes && base == count && !p.ids) break;
       const size_t rows = std::min<size_t>(kRowsPerPage, count - base);
       if (!p.codes || p.codes->data_size() < rows * code_size_ ||
           p.codes->capacity() < kRowsPerPage * code_size_)
         return IndexError_InvalidFormat;
-      graph().chunk_broker().account_auxiliary_chunk(p.codes);
+      chunks_->account_auxiliary_chunk(p.codes);
       if (p.ids) {
-        graph().chunk_broker().account_auxiliary_chunk(p.ids);
+        chunks_->account_auxiliary_chunk(p.ids);
         const size_t bytes = p.ids->data_size();
         if (bytes % sizeof(IdOverride) || bytes > rows * sizeof(IdOverride))
           return IndexError_InvalidFormat;
@@ -390,15 +403,14 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
     if (page == pages_.size()) pages_.emplace_back();
     auto &seg = pages_[page].codes;
     auto &ids = pages_[page].ids;
-    auto &broker = graph().chunk_broker();
     if (!seg) {
-      int ret = broker.alloc_auxiliary_chunk(page_name(page),
-                                             kRowsPerPage * code_size_, &seg);
+      int ret = chunks_->alloc_auxiliary_chunk(page_name("codes.", page),
+                                               kRowsPerPage * code_size_, &seg);
       if (ret != 0) return ret;
     }
     if (id != node && !ids) {
-      int ret = broker.alloc_auxiliary_chunk(
-          ids_name(page), kRowsPerPage * sizeof(IdOverride), &ids);
+      int ret = chunks_->alloc_auxiliary_chunk(
+          page_name("ids.", page), kRowsPerPage * sizeof(IdOverride), &ids);
       if (ret != 0) return ret;
     }
     int ret = graph().ensure_dist_storage();
@@ -521,6 +533,8 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
     return 0;
   }
 
+  DiskAnnChunkStore::Layout layout_{DiskAnnChunkStore::Layout::kV2};
+  std::shared_ptr<DiskAnnChunkStore> chunks_;
   mutable std::shared_mutex lock_;
   IndexStorage::Pointer storage_;
   IndexStorage::Segment::Pointer publication_;

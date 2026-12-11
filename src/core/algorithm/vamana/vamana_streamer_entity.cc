@@ -21,11 +21,14 @@ namespace zvec {
 namespace core {
 
 VamanaStreamerEntity::VamanaStreamerEntity(IndexStreamer::Stats &stats)
-    : stats_(stats) {
+    : VamanaStreamerEntity(stats, VamanaChunkStore::create_default(stats)) {}
+
+VamanaStreamerEntity::VamanaStreamerEntity(IndexStreamer::Stats &stats,
+                                           VamanaChunkStore::Pointer chunks)
+    : stats_(stats), broker_(std::move(chunks)) {
   keys_map_lock_ = std::make_shared<ailego::SharedMutex>();
   keys_map_ = std::make_shared<HashMap<key_t, node_id_t>>();
   keys_map_->set_empty_key(kInvalidKey);
-  broker_ = std::make_shared<ChunkBroker>(stats);
 }
 
 VamanaStreamerEntity::~VamanaStreamerEntity() = default;
@@ -147,7 +150,7 @@ int VamanaStreamerEntity::add_vector(key_t key, const void *vec,
     if (auto dret = ensure_dist_chunk_for(chunk_index); dret != 0) {
       return dret;
     }
-    auto p = broker_->alloc_chunk(ChunkBroker::CHUNK_TYPE_NODE, chunk_index,
+    auto p = broker_->alloc_chunk(VamanaChunkStore::Kind::kNodes, chunk_index,
                                   chunk_size_);
     if (ailego_unlikely(p.first != 0)) {
       LOG_ERROR("Alloc data chunk failed");
@@ -215,7 +218,7 @@ int VamanaStreamerEntity::add_vector_with_id(node_id_t id, const void *vec) {
       if (auto dret = ensure_dist_chunk_for(chunk_idx); dret != 0) {
         return dret;
       }
-      auto p = broker_->alloc_chunk(ChunkBroker::CHUNK_TYPE_NODE, chunk_idx,
+      auto p = broker_->alloc_chunk(VamanaChunkStore::Kind::kNodes, chunk_idx,
                                     chunk_size_);
       if (ailego_unlikely(p.first != 0)) {
         LOG_ERROR("Alloc data chunk failed");
@@ -359,13 +362,11 @@ int VamanaStreamerEntity::open(IndexStorage::Pointer stg,
   broker_->set_max_chunks_size(max_index_size_);
 
   // Init header
-  auto header_chunk = broker_->get_chunk(ChunkBroker::CHUNK_TYPE_HEADER,
-                                         ChunkBroker::kDefaultChunkSeqId);
+  auto header_chunk = broker_->get_chunk(VamanaChunkStore::Kind::kHeader, 0);
   if (!header_chunk) {
     // Open empty index, create header
     auto p =
-        broker_->alloc_chunk(ChunkBroker::CHUNK_TYPE_HEADER,
-                             ChunkBroker::kDefaultChunkSeqId, header_size());
+        broker_->alloc_chunk(VamanaChunkStore::Kind::kHeader, 0, header_size());
     if (ailego_unlikely(p.first != 0)) {
       LOG_ERROR("Alloc header chunk failed");
       return p.first;
@@ -441,9 +442,9 @@ int VamanaStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
   *mutable_header() = *hd;
 
   // Load node chunks
-  size_t chunk_cnt = broker_->get_chunk_cnt(ChunkBroker::CHUNK_TYPE_NODE);
+  size_t chunk_cnt = broker_->get_chunk_cnt(VamanaChunkStore::Kind::kNodes);
   for (size_t i = 0; i < chunk_cnt; ++i) {
-    auto chunk = broker_->get_chunk(ChunkBroker::CHUNK_TYPE_NODE, i);
+    auto chunk = broker_->get_chunk(VamanaChunkStore::Kind::kNodes, i);
     if (ailego_unlikely(!chunk)) {
       LOG_ERROR("Get node chunk %zu failed", i);
       return IndexError_ReadData;
@@ -764,11 +765,12 @@ int VamanaStreamerEntity::ensure_dist_storage() {
 
   // Check if dist chunks already exist in storage (reopened index)
   size_t existing_dist_chunks =
-      broker_->get_chunk_cnt(ChunkBroker::CHUNK_TYPE_NEIGHBOR_DIST);
+      broker_->get_chunk_cnt(VamanaChunkStore::Kind::kEdgeDistances);
   if (existing_dist_chunks > 0) {
     // Load existing dist chunks
     for (size_t i = 0; i < existing_dist_chunks; ++i) {
-      auto chunk = broker_->get_chunk(ChunkBroker::CHUNK_TYPE_NEIGHBOR_DIST, i);
+      auto chunk =
+          broker_->get_chunk(VamanaChunkStore::Kind::kEdgeDistances, i);
       if (ailego_unlikely(!chunk)) {
         LOG_ERROR("Failed to load dist chunk %zu", i);
         return IndexError_ReadData;
@@ -799,7 +801,7 @@ int VamanaStreamerEntity::ensure_dist_chunk_for(uint32_t chunk_index) {
 
   uint32_t dist_chunk_data_size = node_cnt_per_chunk_ * dist_entry_size_;
   uint32_t dist_chunk_size = AlignPageSize(dist_chunk_data_size);
-  auto dp = broker_->alloc_chunk(ChunkBroker::CHUNK_TYPE_NEIGHBOR_DIST,
+  auto dp = broker_->alloc_chunk(VamanaChunkStore::Kind::kEdgeDistances,
                                  chunk_index, dist_chunk_size);
   if (ailego_unlikely(dp.first != 0)) {
     LOG_ERROR("Alloc dist chunk %u failed", chunk_index);
@@ -832,7 +834,7 @@ int VamanaStreamerEntity::alloc_dist_chunks_for_existing_nodes() {
       (total_docs + node_cnt_per_chunk_ - 1) >> node_index_mask_bits_;
 
   for (uint32_t i = 0; i < num_chunks_needed; ++i) {
-    auto p = broker_->alloc_chunk(ChunkBroker::CHUNK_TYPE_NEIGHBOR_DIST, i,
+    auto p = broker_->alloc_chunk(VamanaChunkStore::Kind::kEdgeDistances, i,
                                   dist_chunk_size);
     if (ailego_unlikely(p.first != 0)) {
       LOG_ERROR("Alloc dist chunk %u failed", i);

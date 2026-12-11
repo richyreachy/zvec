@@ -177,7 +177,7 @@ TEST(DiskAnnStreaming, CodePagesShareGraphQuota) {
         ASSERT_EQ(core::IndexError_IndexFull, ret);
         allocated = index->stats().index_size();
         ASSERT_LT(allocated, quota);
-        auto page = storage->get("diskann.stream.v1.codes.0");
+        auto page = storage->get("diskann.stream.v2.codes.0");
         if (quota == (128UL << 10)) {
           EXPECT_EQ(0U, published);
           EXPECT_FALSE(page);
@@ -199,6 +199,97 @@ TEST(DiskAnnStreaming, CodePagesShareGraphQuota) {
     }
     test_util::RemoveTestFiles(path);
   }
+}
+
+TEST(DiskAnnStreaming, NativeAndLegacyGraphLayouts) {
+  const std::string native = "diskann_stream_native";
+  const std::string legacy = "diskann_stream_legacy";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(native);
+    test_util::RemoveTestFiles(legacy);
+  });
+  auto options = parameter(false, MetricType::kL2sq);
+  auto index = IndexFactory::CreateAndInitIndex(*options);
+  ASSERT_NE(nullptr, index);
+  using Storage = StorageOptions::StorageType;
+  ASSERT_EQ(0, index->open(native, {Storage::kMMAP, true}));
+  ASSERT_EQ(0, add(*index, 12));
+  ASSERT_EQ(0, index->close());
+
+  // Build a one-node v1 file with its original directory, counters and CRCs.
+  auto src = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+  auto dst = core::IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, src->init({}));
+  ASSERT_EQ(0, dst->init({}));
+  ASSERT_EQ(0, src->open(native, false));
+  ASSERT_EQ(0, dst->open(legacy, true));
+  for (const auto &entry : src->get_all()) {
+    EXPECT_NE(0U, entry.first.find("HnswT"));
+  }
+  auto native_meta = src->get("diskann.stream.v2.graph.meta");
+  ASSERT_NE(nullptr, native_meta);
+  EXPECT_EQ(56U, native_meta->data_size());
+  native_meta.reset();
+  const std::pair<const char *, const char *> segments[] = {
+      {"IndexMeta", "IndexMeta"},
+      {"diskann.stream.v2.graph.header", "HnswT1S0"},
+      {"diskann.stream.v2.nodes.0", "HnswT3S0"},
+      {"diskann.stream.v2.edge_distances.0", "HnswT7S0"},
+      {"diskann.stream.v2.rabitq", "diskann.stream.v1.rabitq"},
+      {"diskann.stream.v2.codes.0", "diskann.stream.v1.codes.0"},
+      {"diskann.stream.v2.ids.0", "diskann.stream.v1.ids.0"},
+      {"diskann.stream.v2.published", "diskann.stream.v1.published"},
+  };
+  for (const auto &[from, to] : segments) {
+    SCOPED_TRACE(from);
+    auto source = src->get(from);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, dst->append(to, source->data_size() + source->padding_size()));
+    auto target = dst->get(to);
+    ASSERT_NE(nullptr, target);
+    core::IndexStorage::MemoryBlock block;
+    const size_t len = source->data_size();
+    ASSERT_EQ(len, source->read(0, block, len));
+    ASSERT_EQ(len, target->write(0, block.data(), len));
+    target->update_data_crc(source->data_crc());
+  }
+  uint64_t legacy_meta[16]{};
+  legacy_meta[8] = 2UL << 20;
+  ASSERT_EQ(0, dst->append("HnswT2S0", sizeof(legacy_meta)));
+  for (int kind : {1, 2, 3, 7}) {
+    auto chunk = dst->get("HnswT" + std::to_string(kind) + "S0");
+    ASSERT_NE(nullptr, chunk);
+    legacy_meta[kind] = 1;
+    legacy_meta[9] += chunk->capacity();
+  }
+  auto meta_chunk = dst->get("HnswT2S0");
+  ASSERT_EQ(sizeof(legacy_meta),
+            meta_chunk->write(0, legacy_meta, sizeof(legacy_meta)));
+  meta_chunk.reset();
+  ASSERT_EQ(0, dst->close());
+  ASSERT_EQ(0, src->close());
+
+  index = IndexFactory::CreateAndInitIndex(*options);
+  ASSERT_EQ(0, index->open(legacy, {Storage::kMMAP, false}));
+  expect_nearest(*index, 12);
+  ASSERT_EQ(0, add(*index, 17));
+  ASSERT_EQ(0, index->close());
+  index = IndexFactory::CreateAndInitIndex(*options);
+  ASSERT_EQ(0, index->open(legacy, {Storage::kMMAP, false, true}));
+  expect_nearest(*index, 17);
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, src->open(legacy, false));
+  for (const auto &entry : src->get_all()) {
+    EXPECT_NE(0U, entry.first.find("diskann.stream.v2."));
+  }
+  ASSERT_EQ(0, src->close());
+
+  // Reject a mixed directory before the writable open can alter the graph.
+  ASSERT_EQ(0, dst->open(native, false));
+  ASSERT_EQ(0, dst->append("HnswT2S0", 128));
+  ASSERT_EQ(0, dst->close());
+  index = IndexFactory::CreateAndInitIndex(*options);
+  EXPECT_NE(0, index->open(native, {Storage::kMMAP, false}));
 }
 
 TEST(DiskAnnStreaming, InsertSearchReopenAndAppend) {
@@ -378,7 +469,7 @@ TEST(DiskAnnStreaming, RejectsUnpublishedGraph) {
   ASSERT_NE(nullptr, storage);
   ASSERT_EQ(0, storage->init({}));
   ASSERT_EQ(0, storage->open(path, false));
-  auto published = storage->get("diskann.stream.v1.published");
+  auto published = storage->get("diskann.stream.v2.published");
   uint32_t old_count = 0;
   ASSERT_NE(nullptr, published);
   ASSERT_EQ(sizeof(old_count),
