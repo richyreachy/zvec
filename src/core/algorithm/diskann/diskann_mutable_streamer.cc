@@ -91,17 +91,21 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
     read_only = read_only || stg->name() == "MMapFileReadStorage" ||
                 stg->name() == "FileReadStorage" ||
                 stg->name() == "BufferReadStorage";
-    int ret = DiskAnnChunkStore::detect_layout(*stg, &layout_);
-    if (ret != 0) return ret;
-    const auto codec_name = segment_name("rabitq");
-    const auto published_name = segment_name("published");
+    const auto codec_name = DiskAnnChunkStore::segment_name("rabitq");
+    const auto published_name = DiskAnnChunkStore::segment_name("published");
     auto metadata = stg->get(codec_name);
+    const bool existing = metadata != nullptr;
+    if (existing != stg->has(DiskAnnChunkStore::segment_name("graph.meta")) ||
+        existing != stg->has(DiskAnnChunkStore::segment_name("graph.header")) ||
+        existing != stg->has(published_name))
+      return IndexError_InvalidFormat;
     uint32_t published = 0;
     IndexStorage::Segment::Pointer publication;
     if (!metadata) {
-      if (read_only || !stg->get_all().empty()) return IndexError_InvalidFormat;
+      if (read_only || stg->has("IndexMeta") || !stg->get_all().empty())
+        return IndexError_InvalidFormat;
       std::string blob;
-      ret = codec_->serialize(&blob);
+      int ret = codec_->serialize(&blob);
       if (ret != 0) return ret;
       if (stg->append(codec_name, blob.size()) != 0 ||
           !(metadata = stg->get(codec_name)) ||
@@ -136,7 +140,7 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
           codec_->quantized_datapoint_vector_length() != code_size_)
         return IndexError_InvalidFormat;
     }
-    ret = VamanaStreamer::open(stg);
+    int ret = VamanaStreamer::open(stg);
     if (ret != 0) return ret;
     if (published != graph().doc_cnt()) {
       VamanaStreamer::close();
@@ -302,16 +306,12 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
  private:
   VamanaChunkStore::Pointer create_chunk_store(
       IndexStreamer::Stats &stats) override {
-    chunks_ = std::make_shared<DiskAnnChunkStore>(stats, layout_);
+    chunks_ = std::make_shared<DiskAnnChunkStore>(stats);
     return chunks_;
   }
 
-  std::string segment_name(const std::string &suffix) const {
-    return DiskAnnChunkStore::prefix(layout_) + suffix;
-  }
-
-  std::string page_name(const char *kind, size_t page) const {
-    return segment_name(kind) + std::to_string(page);
+  static std::string page_name(const char *kind, size_t page) {
+    return DiskAnnChunkStore::segment_name(kind) + std::to_string(page);
   }
 
   // Graph edges and codes use dense ordinals. Only non-identity public IDs
@@ -533,7 +533,6 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
     return 0;
   }
 
-  DiskAnnChunkStore::Layout layout_{DiskAnnChunkStore::Layout::kV2};
   std::shared_ptr<DiskAnnChunkStore> chunks_;
   mutable std::shared_mutex lock_;
   IndexStorage::Pointer storage_;

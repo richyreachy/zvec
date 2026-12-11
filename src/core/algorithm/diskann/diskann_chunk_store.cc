@@ -19,51 +19,22 @@
 
 namespace zvec {
 namespace core {
-namespace {
-constexpr char kMeta[] = "diskann.stream.v2.graph.meta";
-constexpr char kHeader[] = "diskann.stream.v2.graph.header";
-constexpr char kOldMeta[] = "HnswT2S0";
-constexpr char kOldHeader[] = "HnswT1S0";
-}  // namespace
-
-int DiskAnnChunkStore::detect_layout(const IndexStorage &storage,
-                                     Layout *layout) {
-  const bool v1 = storage.has("diskann.stream.v1.rabitq");
-  const bool v2 = storage.has("diskann.stream.v2.rabitq");
-  if ((v1 && v2) || v1 != storage.has(kOldMeta) ||
-      v1 != storage.has(kOldHeader) || v2 != storage.has(kMeta) ||
-      v2 != storage.has(kHeader) || (!v1 && !v2 && storage.has("IndexMeta"))) {
-    return IndexError_InvalidFormat;
-  }
-  *layout = v1 ? Layout::kV1 : Layout::kV2;
-  return 0;
-}
 
 std::string DiskAnnChunkStore::chunk_name(Kind kind, uint64_t seq) const {
-  const bool old = layout_ == Layout::kV1;
   switch (kind) {
     case Kind::kHeader:
-      return old ? kOldHeader : kHeader;
+      return segment_name("graph.header");
     case Kind::kNodes:
-      return (old ? "HnswT3S" : "diskann.stream.v2.nodes.") +
-             std::to_string(seq);
+      return segment_name("nodes.") + std::to_string(seq);
     case Kind::kEdgeDistances:
-      return (old ? "HnswT7S" : "diskann.stream.v2.edge_distances.") +
-             std::to_string(seq);
+      return segment_name("edge_distances.") + std::to_string(seq);
   }
   std::abort();
 }
 
 int DiskAnnChunkStore::load_meta(const Chunk::Pointer &segment) {
-  if (layout_ == Layout::kV1) {
-    if (segment->data_size() != sizeof(legacy_) ||
-        segment->fetch(0, &legacy_, sizeof(legacy_)) != sizeof(legacy_))
-      return IndexError_InvalidFormat;
-    meta_ = {legacy_.chunk_size, legacy_.graph_bytes, legacy_.counts[3],
-             legacy_.counts[7],  legacy_.revision,    legacy_.created,
-             legacy_.updated};
-  } else if (segment->data_size() != sizeof(meta_) ||
-             segment->fetch(0, &meta_, sizeof(meta_)) != sizeof(meta_)) {
+  if (segment->data_size() != sizeof(meta_) ||
+      segment->fetch(0, &meta_, sizeof(meta_)) != sizeof(meta_)) {
     return IndexError_InvalidFormat;
   }
   if (!meta_.chunk_size || meta_.chunk_size > UINT32_MAX ||
@@ -74,16 +45,6 @@ int DiskAnnChunkStore::load_meta(const Chunk::Pointer &segment) {
 }
 
 int DiskAnnChunkStore::write_meta() {
-  if (layout_ == Layout::kV1) {
-    legacy_.counts[3] = meta_.node_chunks;
-    legacy_.counts[7] = meta_.distance_chunks;
-    legacy_.graph_bytes = meta_.graph_bytes;
-    legacy_.revision = meta_.revision;
-    legacy_.updated = meta_.updated;
-    return meta_segment_->write(0, &legacy_, sizeof(legacy_)) == sizeof(legacy_)
-               ? 0
-               : IndexError_WriteData;
-  }
   return meta_segment_->write(0, &meta_, sizeof(meta_)) == sizeof(meta_)
              ? 0
              : IndexError_WriteData;
@@ -92,16 +53,16 @@ int DiskAnnChunkStore::write_meta() {
 int DiskAnnChunkStore::open(IndexStorage::Pointer storage, uint32_t &chunk_size,
                             bool /*check_crc*/) {
   if (!storage || storage_) return IndexError_NoReady;
-  auto segment = storage->get(layout_ == Layout::kV1 ? kOldMeta : kMeta);
+  const auto name = segment_name("graph.meta");
+  auto segment = storage->get(name);
   if (segment) {
     int ret = load_meta(segment);
     if (ret != 0) return ret;
     chunk_size = static_cast<uint32_t>(meta_.chunk_size);
   } else {
-    if (layout_ == Layout::kV1) return IndexError_InvalidFormat;
-    int ret = storage->append(kMeta, sizeof(Meta));
+    int ret = storage->append(name, sizeof(Meta));
     if (ret != 0) return ret;
-    segment = storage->get(kMeta);
+    segment = storage->get(name);
     if (!segment) return IndexError_WriteData;
     const auto now = static_cast<uint64_t>(ailego::Realtime::Seconds());
     meta_ = {chunk_size, segment->capacity(), 0, 0, 0, now, now};

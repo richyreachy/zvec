@@ -20,13 +20,10 @@ namespace core {
 
 class DiskAnnChunkStore final : public VamanaChunkStore {
  public:
-  enum class Layout { kV1, kV2 };
-  DiskAnnChunkStore(IndexStreamer::Stats &stats, Layout layout)
-      : stats_(stats), layout_(layout) {}
+  explicit DiskAnnChunkStore(IndexStreamer::Stats &stats) : stats_(stats) {}
 
-  static int detect_layout(const IndexStorage &storage, Layout *layout);
-  static const char *prefix(Layout layout) {
-    return layout == Layout::kV1 ? "diskann.stream.v1." : "diskann.stream.v2.";
+  static std::string segment_name(const char *suffix) {
+    return std::string("diskann.stream.v1.") + suffix;
   }
 
   int open(IndexStorage::Pointer storage, uint32_t &chunk_size, bool) override;
@@ -64,27 +61,13 @@ class DiskAnnChunkStore final : public VamanaChunkStore {
   };
   static_assert(sizeof(Meta) == 56);
 
-  // Original v1 graph metadata. Preserve unused slots during v1 appends.
-  struct LegacyMeta {
-    uint64_t counts[8]{};
-    uint64_t chunk_size{};
-    uint64_t graph_bytes{};
-    uint64_t revision{};
-    uint64_t created{};
-    uint64_t updated{};
-    uint64_t reserved[3]{};
-  };
-  static_assert(sizeof(LegacyMeta) == 128);
-
   std::string chunk_name(Kind kind, uint64_t seq) const;
   int load_meta(const Chunk::Pointer &segment);
   int write_meta();
   int allocate(const std::string &name, size_t bytes, Chunk::Pointer *chunk);
 
   IndexStreamer::Stats &stats_;
-  Layout layout_;
   Meta meta_;
-  LegacyMeta legacy_;
   IndexStorage::Pointer storage_;
   Chunk::Pointer meta_segment_;
   size_t limit_{};

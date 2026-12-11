@@ -1,6 +1,6 @@
 # 可写 DiskANN 的存储、量化与流式写入
 
-本文描述 `streaming=true` 的 DiskANN。新建索引采用 v2 文件布局。用一个例子贯穿三章：**B 是文档行 1，却比行 0 的 A 先写入**。第一章看 B 占用哪些字节，第二章看同一条向量为什么要存两种表示，第三章跟踪 A 追加时谁在写、查询何时能看到它。
+本文描述 `streaming=true` 的 DiskANN。索引文件采用 DiskANN 独立维护的 v1 布局。用一个例子贯穿三章：**B 是文档行 1，却比行 0 的 A 先写入**。第一章看 B 占用哪些字节，第二章看同一条向量为什么要存两种表示，第三章跟踪 A 追加时谁在写、查询何时能看到它。
 
 ## 第一章　一个索引文件里的 chunk
 
@@ -18,9 +18,9 @@ flowchart TD
 
 **图 1** 展示逻辑分组。Vamana 决定新节点应与谁连边，通过 `VamanaChunkStore` 请求图头、节点块和边距离块。流式 DiskANN 注入自己的 `DiskAnnChunkStore`，负责这些块的命名、分配、记账与刷盘，并为导航码和 ID 页提供相同的容量预算。独立 Vamana 使用原有存储后端。HNSW 有自己的分块实现。[图存储接口](src/core/algorithm/vamana/vamana_chunk_store.h) · [DiskANN 分块实现](src/core/algorithm/diskann/diskann_chunk_store.cc)
 
-### v2 段目录
+### v1 段目录
 
-下表各名称均以 `diskann.stream.v2.` 开头。通用的 `IndexVersion` 和 `IndexMeta` 也保存在文件中。
+下表各名称均以 `diskann.stream.v1.` 开头。通用的 `IndexVersion` 和 `IndexMeta` 也保存在文件中。
 
 | 段名后缀 | 保存的内容 | 何时使用 |
 | --- | --- | --- |
@@ -43,9 +43,11 @@ nodes.0 中的节点 0（B）
 
 节点块按节点记录大小计算每块可容纳的节点数。导航码独立按 4096 行分页。节点 4097 的导航码在 `codes.1` 的第 1 槽，页内字节偏移等于一条码的长度。普通页和大页存储按各自的页大小分配容量，空间预算按预留容量计算。重开时先从 `graph.meta` 恢复图块容量，再计入量化器、发布计数和实际存在的编码页、ID 页。[节点布局与寻址](src/core/algorithm/vamana/vamana_streamer_entity.h) · [导航码页与 ID 页](src/core/algorithm/diskann/diskann_mutable_streamer.cc)
 
-### 旧文件如何续写
+### 重新打开索引
 
-打开文件时先检查量化器描述、图头和分块元数据是否属于同一版布局。v1 使用 `HnswT2S0` 存放 128 字节的旧分块元数据，`HnswT1S0` 是图头，`HnswT3S<N>` 和 `HnswT7S<N>` 是节点块和距离块。这些历史名称仅用于定位旧数据。DiskANN 自己解析 v1 计数，续写时沿用旧名称和元数据格式。新建文件直接使用 v2。识别到两种布局的图头或分块元数据混用时，打开返回格式错误。[格式识别与兼容读写](src/core/algorithm/diskann/diskann_chunk_store.cc)
+如果已有索引来自此前的实验布局，需要使用原始向量重建为 v1。
+
+打开已有文件时先检查 `rabitq`、`graph.meta`、`graph.header` 和 `published` 是否齐全。随后从 56 字节的分块元数据恢复块大小与计数，载入导航码和行号映射。缺少必要段或元数据尺寸错误均返回格式错误。重新以可写方式打开后，追加仍写入同一组 `diskann.stream.v1.*` 段。[分块元数据](src/core/algorithm/diskann/diskann_chunk_store.cc) · [打开与续写](src/core/algorithm/diskann/diskann_mutable_streamer.cc)
 
 ## 第二章　同一条向量的两种表示
 
@@ -98,15 +100,14 @@ sequenceDiagram
 
 查询可见性和刷盘是两个时点。独占锁保证同一进程内的查询看不到一次追加的中间状态；`flush(checkpoint)` 刷新图头、分块元数据及底层存储。发布行数用于重开时发现不一致，当前实现没有跨段事务回滚。[刷盘路径](src/core/algorithm/diskann/diskann_chunk_store.cc) · [重开校验](src/core/algorithm/diskann/diskann_mutable_streamer.cc)
 
-在 Collection 层，新写入的文档先进入活动段的 Flat 索引。执行 `optimize` 时，若无过滤且首段字段配置与输出相同，可复制首段的流式图并追加尾段。首段是 v1 时，复制件沿用 v1；需要过滤或修改出度等配置时，新建 v2 目标图，按公开行号迭代、过滤并重新编号。[段合并与复用条件](src/db/index/segment/segment_helper.cc)
+在 Collection 层，新写入的文档先进入活动段的 Flat 索引。执行 `optimize` 时，若无过滤且首段字段配置与输出相同，可复制首段的流式图并追加尾段。需要过滤或修改出度等配置时，新建目标图，按公开行号迭代、过滤并重新编号。[段合并与复用条件](src/db/index/segment/segment_helper.cc)
 
 ## 验证入口
 
 | 想验证什么 | 对应测试 |
 | --- | --- |
-| v2 实际段名、56 字节分块元数据、v1 追加后只读重开、混合布局被拒绝 | [NativeAndLegacyGraphLayouts](tests/core/interface/diskann_streaming_test.cc) |
+| v1 段目录与 56 字节分块元数据 | [PersistsDiskAnnV1Segments](tests/core/interface/diskann_streaming_test.cc) |
+| 打开不完整的段目录时，在写入编码器和发布计数前返回错误 | [RejectsPartialChunkDirectoryBeforeWriting](tests/core/interface/diskann_streaming_test.cc) |
 | 编码页与图块共用配额、跨页与跨图块查询、读写并发、发布行数不匹配 | [DiskAnnStreaming](tests/core/interface/diskann_streaming_test.cc) |
 | 固定中心编码、零向量及序列化 | [RaBitQ 量化器测试](tests/turbo/turbo_rabit_quantizer_test.cc) |
 | 乱序 ID 下的首段复用、过滤重建、配置变更重建，以及 Collection 优化后重开 | [段合并测试](tests/db/index/segment/segment_helper_test.cc) · [Collection 生命周期测试](tests/db/diskann_mobile_collection_test.cc) |
-
-在 macOS arm64 上，重构提交 `5c30acf1` 通过上述相关测试共 67 项。另用两个版本的二进制交叉打开同一文件：先用 `9b04d8af` 按相邻行号互换的顺序写入 4096 行，再用新版本追加 8 行，跨入第二个导航码页。最后用旧版本只读重开，核对总数为 4104，并对新旧节点抽样检查取回的向量字节和线性搜索结果。
