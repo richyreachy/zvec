@@ -28,7 +28,7 @@ flowchart LR
     input["提交 B"] --> append["写导航码和图节点<br/>更新邻居与行号映射"]
     append --> publish["发布行数，释放写锁"]
     publish --> query["查询同一张图可见 B"]
-    publish -->|刷盘、重开| next["恢复原图，继续追加 A"]
+    publish -->|刷盘后重开| next["恢复原图，继续追加 A"]
 ```
 
 两条路径的流式目标图均支持 64–4095 维的稠密 FP16、FP32 向量，度量可选平方 L2、内积或余弦。流式模式默认关闭。
