@@ -417,6 +417,7 @@ struct ZVEC_CORE_API IVFIndexParam : public BaseIndexParam {
   std::shared_ptr<BaseIndexParam> l1_index = nullptr;
   std::shared_ptr<BaseIndexParam> l2_index = nullptr;
   bool use_soar = kDefaultIvfUseSoar;
+  bool streaming = false;
 
   // Constructors with delegation
   IVFIndexParam();

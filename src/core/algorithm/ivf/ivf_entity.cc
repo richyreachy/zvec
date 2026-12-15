@@ -831,6 +831,7 @@ int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) {
 }
 
 int IVFEntity::load(const IndexStorage::Pointer &container) {
+  chunks_.reset();
   block_scanner_.reset();
   scan_blocks_.reset();
   scan_list_offsets_.reset();
@@ -954,6 +955,20 @@ int IVFEntity::load(const IndexStorage::Pointer &container) {
     return IndexError_InvalidFormat;
   }
 
+  if (container->has(IVFChunks::kDirectory)) {
+    if (!quantizer_ || features_ || packed_quantizer_ ||
+        quantizer_->quantized_datapoint_vector_length() !=
+            meta_.element_size() ||
+        (quantizer_->type() != turbo::QuantizeType::kFp32 &&
+         quantizer_->type() != turbo::QuantizeType::kRabit)) {
+      return IndexError_Unsupported;
+    }
+    chunks_ = std::make_shared<IVFChunks>(header_.total_vector_count,
+                                          meta_.element_size());
+    ret = chunks_->load(container, inverted_list_count());
+    if (ret != 0) return ret;
+  }
+
   LOG_DEBUG(
       "Load inverted index done, docs=%u invertedListCnt=%u "
       "elementSize=%u metric=%s reformer=%s",
@@ -961,6 +976,32 @@ int IVFEntity::load(const IndexStorage::Pointer &container) {
       meta_.element_size(), meta_.metric_name().c_str(),
       meta_.reformer_name().c_str());
   return 0;
+}
+
+// Streamed rows use the persisted Turbo code, including the full RaBitQ
+// residual. A partial chunk can be scored without padding or repacking it.
+int IVFEntity::scan_chunks(size_t list, const IndexFilter *filter,
+                           uint32_t *scanned, IndexDocumentHeap *heap,
+                           IndexContext::Stats *stats,
+                           const CandidateVisitor &visitor) const {
+  if (!chunks_) return 0;
+  return chunks_->scan(list, [&](uint32_t id, uint64_t key, const void *code) {
+    ++*scanned;
+    if (filter && filter->is_valid() && (*filter)(key)) {
+      ++*stats->mutable_filtered_count();
+      return;
+    }
+    float score;
+    if (block_scanner_)
+      score = block_scanner_->score_row(code, query_distance_);
+    else
+      query_features_distance(nullptr, code, 1, &score);
+    ++*stats->mutable_dist_calced_count();
+    if (visitor)
+      visitor(key, score);
+    else
+      heap->emplace(key, score, id);
+  });
 }
 
 int IVFEntity::search(size_t inverted_list_id, const void *query,
@@ -972,9 +1013,13 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
       packed_query_.empty()) {
     return IndexError_InvalidArgument;
   }
-  if (block_scanner_)
-    return search_packed(inverted_list_id, &filter, scan_count, heap,
-                         context_stats, visitor);
+  if (block_scanner_) {
+    int ret = search_packed(inverted_list_id, &filter, scan_count, heap,
+                            context_stats, visitor);
+    if (ret != 0) return ret;
+    return scan_chunks(inverted_list_id, &filter, scan_count, heap,
+                       context_stats, visitor);
+  }
   ailego_assert_with(inverted_list_id < header_.inverted_list_count,
                      "invalid id");
   IndexStorage::MemoryBlock meta_block;
@@ -1100,7 +1145,8 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   }
 
   *scan_count = list_meta->vector_count;
-  return 0;
+  return scan_chunks(inverted_list_id, &filter, scan_count, heap, context_stats,
+                     visitor);
 }
 
 //! search in inverted list without filter
@@ -1112,9 +1158,13 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
       packed_query_.empty()) {
     return IndexError_InvalidArgument;
   }
-  if (block_scanner_)
-    return search_packed(inverted_list_id, nullptr, scan_count, heap,
-                         context_stats, visitor);
+  if (block_scanner_) {
+    int ret = search_packed(inverted_list_id, nullptr, scan_count, heap,
+                            context_stats, visitor);
+    if (ret != 0) return ret;
+    return scan_chunks(inverted_list_id, nullptr, scan_count, heap,
+                       context_stats, visitor);
+  }
   ailego_assert_with(inverted_list_id < header_.inverted_list_count,
                      "invalid id");
   IndexStorage::MemoryBlock meta_block;
@@ -1213,7 +1263,8 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   }
 
   *scan_count = list_meta->vector_count;
-  return 0;
+  return scan_chunks(inverted_list_id, nullptr, scan_count, heap, context_stats,
+                     visitor);
 }
 
 int IVFEntity::search_packed(size_t list_id, const IndexFilter *filter,
@@ -1422,6 +1473,8 @@ int IVFEntity::search_packed_impl(size_t list_id, const IndexFilter *filter,
 }
 
 turbo::ManyToManyDistanceFunc IVFEntity::many_distance() const {
+  // The many-to-many fast path assumes one contiguous range per list.
+  if (chunks_ && chunks_->count()) return {};
   const auto &quantizer = quantizer_ ? quantizer_ : distance_quantizer_;
   if (!quantizer || meta_.major_order() != IndexMeta::MO_ROW ||
       packed_quantizer_ || !query_distance_.batch_valid())
@@ -1732,6 +1785,8 @@ int IVFEntity::get_vector(size_t id, IndexStorage::MemoryBlock &block) const {
 
 int IVFEntity::read_posting_vector(size_t id,
                                    IndexStorage::MemoryBlock &block) const {
+  if (chunks_ && id >= header_.total_vector_count)
+    return chunks_->read(id, block);
   if (id >= vector_count()) {
     return IndexError_InvalidArgument;
   }
@@ -1786,7 +1841,11 @@ int IVFEntity::key_to_id(uint64_t key, uint32_t *id) const {
   *id = std::numeric_limits<uint32_t>::max();
   //! Do binary search
   uint32_t start = 0UL;
-  uint32_t end = vector_count();
+  if (chunks_) {
+    *id = chunks_->find(key);
+    if (*id != UINT32_MAX) return 0;
+  }
+  uint32_t end = header_.total_vector_count;
   IndexStorage::MemoryBlock data;
   uint32_t idx = 0u;
   while (start < end) {
@@ -1798,7 +1857,7 @@ int IVFEntity::key_to_id(uint64_t key, uint32_t *id) const {
     }
     IndexStorage::MemoryBlock key_block;
     uint32_t local_id = *reinterpret_cast<const uint32_t *>(data.data());
-    if (local_id >= vector_count()) {
+    if (local_id >= header_.total_vector_count) {
       return IndexError_InvalidFormat;
     }
     if (ailego_unlikely(keys_->read(local_id * sizeof(uint64_t), key_block,
@@ -1888,6 +1947,7 @@ IVFEntity::Pointer IVFEntity::clone(const IVFEntity::Pointer &entity) const {
   entity->packed_quantizer_ = packed_quantizer_;
   entity->packed_query_ = {};
   entity->header_ = this->header_;
+  entity->chunks_ = chunks_;
   entity->container_ = this->container_;
 
   entity->inverted_ = inverted;

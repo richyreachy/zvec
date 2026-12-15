@@ -16,6 +16,7 @@
 #include <string>
 #include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_params.h"
@@ -29,6 +30,59 @@
 #endif
 
 namespace zvec::core_interface {
+
+namespace {
+// FileDumper produces a sealed file. Copy the trained segments once into an
+// extensible mapping, then publish the complete base and empty tail directory.
+// Subsequent appends never rewrite the original segment bytes.
+int CreateStreamingBase(const std::string &source, const std::string &path) {
+  auto base = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+  auto output = core::IndexFactory::CreateStorage("MMapFileStorage");
+  if (!base || !output) return core::IndexError_NoExist;
+  int ret = base->init({});
+  if (ret != 0) return ret;
+  ret = base->open(source, false);
+  if (ret != 0) return ret;
+  core::InvertedIndexHeader header;
+  auto meta = base->get(core::IVF_INVERTED_HEADER_SEG_ID);
+  if (!meta || meta->fetch(0, &header, sizeof(header)) != sizeof(header) ||
+      !header.inverted_list_count)
+    return core::IndexError_InvalidFormat;
+  ailego::Params options;
+  options.set(core::MMAPFILE_STORAGE_SEGMENT_META_CAPACITY, 4096u);
+  ret = output->init(options);
+  if (ret != 0) return ret;
+  ailego::StagedPath staged;
+  if (!staged.prepare(path)) return core::IndexError_CreateFile;
+  ret = output->open(staged.path(), true);
+  if (ret != 0) return ret;
+  for (const auto &[name, input] : base->get_all()) {
+    if (output->has(name)) continue;  // storage creates its own version segment
+    const size_t len = input->data_size();
+    ret = output->append(name, std::max<size_t>(1, len));
+    if (ret != 0) return ret;
+    auto dest = output->get(name);
+    if (!dest) return core::IndexError_NoExist;
+    core::IndexStorage::MemoryBlock bytes;
+    if (len && (input->read(0, bytes, len) != len ||
+                dest->write(0, bytes.data(), len) != len))
+      return core::IndexError_WriteData;
+  }
+  std::vector<uint32_t> counts(header.inverted_list_count, 0);
+  const auto bytes = counts.size() * sizeof(uint32_t);
+  ret = output->append(core::IVFChunks::kDirectory, bytes);
+  if (ret != 0) return ret;
+  auto dir = output->get(core::IVFChunks::kDirectory);
+  if (!dir || dir->write(0, counts.data(), bytes) != bytes)
+    return core::IndexError_WriteData;
+  dir.reset();
+  ret = output->flush();
+  if (ret != 0) return ret;
+  ret = output->close();
+  if (ret != 0) return ret;
+  return staged.publish() ? 0 : core::IndexError_CreateFile;
+}
+}  // namespace
 
 int IVFIndex::create_and_init_converter_reformer(
     const QuantizerParam &param, const BaseIndexParam &index_param) {
@@ -105,6 +159,14 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
   use_rabitq_ = param_.quantizer_param &&
                 param_.quantizer_param->type == QuantizerType::kRabitq;
   legacy_rabitq_ = false;
+  if (param_.streaming &&
+      (param_.use_soar || !ivf_quantizer_ ||
+       param_.data_type != DataType::DT_FP32 ||
+       (param_.quantizer_param &&
+        param_.quantizer_param->type != QuantizerType::kNone &&
+        !use_rabitq_))) {
+    return core::IndexError_Unsupported;
+  }
   if (!use_rabitq_) {
     param_.nlist = std::max(1, std::min(1024, param_.nlist));
     param_.niters = std::max(1, std::min(1024, param_.niters));
@@ -212,7 +274,11 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
 #endif
   ret = streamer->init(persisted, params);
   if (ret != 0) return ret;
-  ret = streamer->open(storage);
+  if (param_.streaming &&
+      (!storage->has(core::IVFChunks::kDirectory) ||
+       persisted.quantizer_name() != proxima_index_meta_.quantizer_name()))
+    return core::IndexError_Mismatch;
+  ret = streamer->open(storage, is_read_only_ || !param_.streaming);
   if (ret != 0) return ret;
   if (loaded.reformer_) {
     ret = loaded.reformer_->load(storage);
@@ -248,11 +314,20 @@ int IVFIndex::open(const std::string &file_path,
     return core::IndexError_Unsupported;
   }
 #endif
+  if (param_.streaming && !storage_options.read_only &&
+      storage_options.type != StorageOptions::StorageType::kMMAP)
+    return core::IndexError_Unsupported;
+  is_read_only_ = storage_options.read_only;
   ailego::Params storage_params;
   const char *name;
   switch (storage_options.type) {
     case StorageOptions::StorageType::kMMAP:
-      name = "MMapFileReadStorage";
+      name = param_.streaming && !is_read_only_ ? "MMapFileStorage"
+                                                : "MMapFileReadStorage";
+      storage_params.set(core::MMAPFILE_STORAGE_COPY_ON_WRITE,
+                         storage_options.copy_on_write);
+      storage_params.set(core::MMAPFILE_STORAGE_FORCE_FLUSH,
+                         storage_options.copy_on_write);
       break;
     case StorageOptions::StorageType::kBufferPool:
       // Populate the bounded page cache on demand after dump/reopen.
@@ -292,6 +367,7 @@ int IVFIndex::generate_holder() {
 
 int IVFIndex::add(const VectorData &vector, uint32_t doc_id) {
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
+  if (is_trained_ && param_.streaming) return Index::add(vector, doc_id);
   if (is_trained_ || build_stage_ != BuildStage::kCollecting) {
     LOG_ERROR("this IVF index is trained or has a pending build");
     return core::IndexError_Runtime;
@@ -375,7 +451,10 @@ int IVFIndex::dump_and_open() {
       return core::IndexError_NoExist;
     }
 
-    int ret = dumper->create(file_path_);
+    ailego::StagedPath temporary;
+    if (param_.streaming && !temporary.prepare(file_path_))
+      return core::IndexError_CreateFile;
+    int ret = dumper->create(param_.streaming ? temporary.path() : file_path_);
     if (ret != 0) {
       return ret;
     }
@@ -396,6 +475,10 @@ int IVFIndex::dump_and_open() {
       return ret;
     }
     dumper.reset();
+    if (param_.streaming) {
+      ret = CreateStreamingBase(temporary.path(), file_path_);
+      if (ret != 0) return ret;
+    }
 
     // A retry at kDumped only reopens the file.
     builder_.reset();
@@ -570,6 +653,20 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
     return 0;
   }
   if (is_trained_) {
+    if (param_.streaming && !filter.is_valid()) {
+      // The reducer assigns new row IDs after the existing target rows.
+      // Reject incompatible decoded inputs before publishing any tail rows.
+      for (const auto &index : indexes) {
+        if (!index || index.get() == this)
+          return core::IndexError_InvalidArgument;
+        const auto source = index->get_param();
+        if (!source || source->is_sparse ||
+            source->data_type != param_.data_type ||
+            source->dimension != param_.dimension)
+          return core::IndexError_Mismatch;
+      }
+      return Index::merge(indexes, filter, options);
+    }
     // Dumping to a loaded index would overwrite its file before the existing
     // streamer rejects open(). Rebuilding requires a separate target index.
     LOG_ERROR("Cannot merge into a trained IVF index; use a new target");

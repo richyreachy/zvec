@@ -181,6 +181,13 @@ Status IvfRabitqIndexParams::validate() const {
 }
 
 Status IVFIndexParams::validate() const {
+  if (streaming_ && (use_soar_ || quantizer_param_.enable_rotate() ||
+                     (quantize_type_ != QuantizeType::UNDEFINED &&
+                      quantize_type_ != QuantizeType::RABITQ))) {
+    return Status::InvalidArgument(
+        "Streaming IVF requires plain or RaBitQ postings without SOAR or extra "
+        "rotation");
+  }
   if (auto s = VectorIndexParams::validate(); !s.ok()) {
     return s;
   }

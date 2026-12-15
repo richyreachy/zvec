@@ -88,6 +88,7 @@ constexpr uint32_t kNIters = 3;
 constexpr uint32_t kUseSoar = 4;
 constexpr uint32_t kTotalBits = 5;
 constexpr uint32_t kSampleCount = 6;
+constexpr uint32_t kStreaming = 7;
 }  // namespace f_ivf
 namespace f_diskann {
 constexpr uint32_t kBase = 1;
@@ -509,6 +510,7 @@ void EncodeIvf(const IVFIndexParams *params, std::string *out) {
   w.put_varint(f_ivf::kNList, static_cast<uint64_t>(params->n_list()));
   w.put_varint(f_ivf::kNIters, static_cast<uint64_t>(params->n_iters()));
   w.put_bool(f_ivf::kUseSoar, params->use_soar());
+  if (params->streaming()) w.put_bool(f_ivf::kStreaming, true);
   // Mirror canonical RaBitQ settings for older readers, retaining the legacy
   // field numbers and default omission. There is no second in-memory source.
   if (params->quantize_type() == QuantizeType::RABITQ &&
@@ -530,6 +532,7 @@ IVFIndexParams::OPtr DecodeIvf(std::string_view buf) {
   int32_t n_list = 0;
   int32_t n_iters = 0;
   bool use_soar = false;
+  bool streaming = false;
   int32_t total_bits = core_interface::kDefaultRabitqTotalBits;
   int32_t sample_count = 0;
   Reader r(buf);
@@ -550,6 +553,9 @@ IVFIndexParams::OPtr DecodeIvf(std::string_view buf) {
       case f_ivf::kSampleCount:
         sample_count = r.int32_value();
         break;
+      case f_ivf::kStreaming:
+        streaming = r.bool_value();
+        break;
       case f_ivf::kUseSoar:
         use_soar = r.bool_value();
         break;
@@ -565,7 +571,7 @@ IVFIndexParams::OPtr DecodeIvf(std::string_view buf) {
   }
   return std::make_shared<IVFIndexParams>(base.metric_type, n_list, n_iters,
                                           use_soar, base.quantize_type,
-                                          base.quantizer_param);
+                                          base.quantizer_param, streaming);
 }
 
 void EncodeDiskAnn(const DiskAnnIndexParams *params, std::string *out) {

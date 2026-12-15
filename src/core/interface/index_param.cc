@@ -261,6 +261,7 @@ ailego::JsonObject IVFIndexParam::serialize_to_json_object(
   auto json_obj = BaseIndexParam::serialize_to_json_object(omit_empty_value);
   json_obj.set("nlist", ailego::JsonValue(nlist));
   json_obj.set("niters", ailego::JsonValue(niters));
+  if (streaming) json_obj.set("streaming", ailego::JsonValue(true));
   if (!omit_empty_value || use_soar) {
     json_obj.set("use_soar", ailego::JsonValue(use_soar));
   }
@@ -348,6 +349,7 @@ bool IVFIndexParam::deserialize_from_json_object(
   DESERIALIZE_VALUE_FIELD(json_obj, nlist);
   DESERIALIZE_VALUE_FIELD(json_obj, niters);
   DESERIALIZE_VALUE_FIELD(json_obj, use_soar);
+  DESERIALIZE_VALUE_FIELD(json_obj, streaming);
 
   int total_bits = kDefaultRabitqTotalBits;
   int sample_count = 0;

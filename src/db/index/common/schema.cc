@@ -256,6 +256,11 @@ Status FieldSchema::validate() const {
               QuantizeTypeCodeBook::AsString(quantize_type));
         }
       }
+      if (const auto *ivf =
+              dynamic_cast<const IVFIndexParams *>(vector_index_params);
+          ivf && ivf->streaming() && data_type_ != DataType::VECTOR_FP32) {
+        return Status::InvalidArgument("Streaming IVF requires VECTOR_FP32");
+      }
       if (index_params_->type() == IndexType::IVF &&
           vector_index_params->metric_type() == MetricType::IP) {
         if (data_type_ != DataType::VECTOR_FP16 &&

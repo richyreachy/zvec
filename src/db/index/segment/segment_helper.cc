@@ -742,9 +742,26 @@ Status SegmentHelper::ReduceVectorIndex(
               ? collect_merge_indexers(&Segment::get_quant_vector_indexer)
               : collect_merge_indexers(&Segment::get_vector_indexer);
 
+      // Only the first trained IVF can supply a reusable codebook. Keep
+      // the raw inputs for every tail and for a possible full rebuild.
+      VectorColumnIndexer::Ptr quantized_base;
+      if (!filter && !input_segments.empty() && !quant_merge_sources.empty() &&
+          vector_index_params->type() == IndexType::IVF &&
+          static_cast<const IVFIndexParams &>(*vector_index_params)
+              .streaming()) {
+        const auto &first = input_segments.front();
+        auto raw = first->get_vector_indexer(field->name());
+        auto trained = first->get_quant_vector_indexer(field->name());
+        if (raw.size() == 1 && trained.size() == 1 &&
+            raw.front() == quant_merge_sources.front() &&
+            raw.front()->doc_count() == trained.front()->doc_count() &&
+            trained.front()->field_schema() == *field_for_quantize) {
+          quantized_base = trained.front();
+        }
+      }
       s = MergeWithOptionalReuse(vector_quan_index_path, *field_for_quantize,
                                  quant_merge_sources, filter, concurrency,
-                                 nullptr);
+                                 nullptr, quantized_base);
       CHECK_RETURN_STATUS(s);
 
       if (vector_indexer != nullptr) {
@@ -768,20 +785,23 @@ Status SegmentHelper::ReduceVectorIndex(
 namespace {
 
 // Only the first indexer's file is reused as the merge base; the remaining
-// indexers are merged in via Merge(). Reuse is restricted to streaming
-// indexes (HNSW, FLAT). Builder-rebuild indexes (IVF, VAMANA) and HNSW_RABITQ,
-// IVF_RABITQ fall back to the full-rebuild merge.
-bool CanReuseFirstIndexer(const std::vector<VectorColumnIndexer::Ptr> &indexers,
+// indexers are appended via Merge(). Filtering may renumber the base rows.
+bool CanReuseFirstIndexer(const VectorColumnIndexer::Ptr &base,
                           const FieldSchema &output_field,
                           const IndexFilter::Ptr &filter) {
-  if (filter != nullptr || indexers.empty()) {
+  if (filter != nullptr || !base) {
     return false;
+  }
+  if (output_field.index_type() == IndexType::IVF) {
+    const auto &params =
+        static_cast<const IVFIndexParams &>(*output_field.index_params());
+    return params.streaming() && base->field_schema() == output_field;
   }
   if (output_field.index_type() != IndexType::HNSW &&
       output_field.index_type() != IndexType::FLAT) {
     return false;
   }
-  const auto &first_field = indexers.front()->field_schema();
+  const auto &first_field = base->field_schema();
   if (first_field.index_type() != output_field.index_type()) {
     return false;
   }
@@ -811,7 +831,8 @@ Status SegmentHelper::MergeWithOptionalReuse(
     const std::string &output_index_path, const FieldSchema &index_field,
     std::vector<VectorColumnIndexer::Ptr> source_indexers,
     const IndexFilter::Ptr &filter, int concurrency,
-    VectorColumnIndexer::Ptr *merged_indexer) {
+    VectorColumnIndexer::Ptr *merged_indexer,
+    VectorColumnIndexer::Ptr quantized_base) {
   vector_column_params::MergeOptions merge_options;
   if (concurrency == 0) {
     merge_options.pool = GlobalResource::Instance().optimize_thread_pool();
@@ -825,8 +846,11 @@ Status SegmentHelper::MergeWithOptionalReuse(
   bool reused_base_index = false;
   Status s;
 
-  if (CanReuseFirstIndexer(source_indexers, index_field, filter)) {
-    const auto &first_indexer = source_indexers.front();
+  auto first_indexer = std::move(quantized_base);
+  if (!first_indexer && !source_indexers.empty())
+    first_indexer = source_indexers.front();
+  if (!source_indexers.empty() &&
+      CanReuseFirstIndexer(first_indexer, index_field, filter)) {
     LOG_INFO(
         "Reusing first indexer as merge base. "
         "field[%s] src[%s] dst[%s] tail_indexers[%zu]",

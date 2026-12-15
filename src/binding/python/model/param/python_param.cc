@@ -1288,10 +1288,10 @@ Examples:
   ivf_params
       .def(py::init([](MetricType metric_type, int n_list, int n_iters,
                        bool use_soar, QuantizeType quantize_type,
-                       QuantizerParam quantizer_param) {
+                       QuantizerParam quantizer_param, bool streaming) {
              return std::make_shared<IVFIndexParams>(
                  metric_type, n_list, n_iters, use_soar, quantize_type,
-                 quantizer_param);
+                 quantizer_param, streaming);
            }),
            py::arg("metric_type") = MetricType::IP,
            py::arg("n_list") = ivf_defaults.n_list(),
@@ -1299,6 +1299,7 @@ Examples:
            py::arg("use_soar") = ivf_defaults.use_soar(),
            py::arg("quantize_type") = QuantizeType::UNDEFINED,
            py::arg("quantizer_param") = QuantizerParam(),
+           py::arg("streaming") = false,
            R"pbdoc(
 Constructs an IVFIndexParam instance.
 
@@ -1308,6 +1309,7 @@ Args:
         Defaults to 1024.
     n_iters (int, optional): Number of k-means iterations during training.
         Defaults to 10.
+    streaming (bool, optional): Reuse trained FP32 IVF lists on compatible merges. Defaults to False.
     use_soar (bool, optional): Enable SOAR optimization. Defaults to False.
     quantize_type (QuantizeType, optional): Vector quantization type.
         Defaults to QuantizeType.UNDEFINED.
@@ -1319,6 +1321,7 @@ Args:
       .def_property_readonly(
           "n_iters", &IVFIndexParams::n_iters,
           "int: Number of k-means iterations during training.")
+      .def_property_readonly("streaming", &IVFIndexParams::streaming)
       .def_property_readonly("use_soar", &IVFIndexParams::use_soar,
                              "bool: Whether SOAR optimization is enabled.")
       .def(
@@ -1330,6 +1333,7 @@ Args:
             dict["n_list"] = self.n_list();
             dict["n_iters"] = self.n_iters();
             dict["use_soar"] = self.use_soar();
+            dict["streaming"] = self.streaming();
             dict["quantize_type"] =
                 quantize_type_to_string(self.quantize_type());
             dict["quantizer_param"] =
@@ -1345,6 +1349,7 @@ Args:
                     ", \"n_list\":" + std::to_string(self.n_list()) +
                     ", \"n_iters\":" + std::to_string(self.n_iters()) +
                     ", \"use_soar\":" + std::to_string(self.use_soar()) +
+                    ", \"streaming\":" + std::to_string(self.streaming()) +
                     ", \"quantize_type\":" +
                     quantize_type_to_string(self.quantize_type()) +
                     ", \"quantizer_param\":" +
@@ -1356,13 +1361,18 @@ Args:
           [](const IVFIndexParams &self) {
             return py::make_tuple(self.metric_type(), self.n_list(),
                                   self.n_iters(), self.use_soar(),
-                                  self.quantize_type(), self.quantizer_param());
+                                  self.quantize_type(), self.quantizer_param(),
+                                  self.streaming());
           },
           [](py::tuple t) {
             if (t.size() < 5 || t.size() > 7)
               throw std::runtime_error("Invalid state for IVFIndexParams");
             QuantizerParam qp;
-            if (t.size() == 7) {
+            bool streaming = false;
+            if (t.size() == 7 && py::isinstance<QuantizerParam>(t[5])) {
+              qp = t[5].cast<QuantizerParam>();
+              streaming = t[6].cast<bool>();
+            } else if (t.size() == 7) {
               qp = t[6].cast<QuantizerParam>();
             } else if (t.size() == 6) {
               // Older six-field states stored enable_rotate at this position.
@@ -1372,7 +1382,7 @@ Args:
             }
             return std::make_shared<IVFIndexParams>(
                 t[0].cast<MetricType>(), t[1].cast<int>(), t[2].cast<int>(),
-                t[3].cast<bool>(), t[4].cast<QuantizeType>(), qp);
+                t[3].cast<bool>(), t[4].cast<QuantizeType>(), qp, streaming);
           }));
 
   // DiskAnnIndexParams

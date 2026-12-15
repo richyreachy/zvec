@@ -745,6 +745,7 @@ class ProximaEngineHelper {
         index_param_builder->with_n_list(db_index_params->n_list());
         index_param_builder->with_n_iters(db_index_params->n_iters());
         index_param_builder->with_use_soar(db_index_params->use_soar());
+        index_param_builder->with_streaming(db_index_params->streaming());
         return index_param_builder->build();
       }
 

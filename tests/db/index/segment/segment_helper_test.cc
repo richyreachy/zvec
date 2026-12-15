@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <thread>
 #include <variant>
@@ -32,6 +33,7 @@
 #include <arrow/result.h>
 #include <arrow/table.h>
 #include <gtest/gtest.h>
+#include <zvec/core/framework/index_framework.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/index/column/vector_column/vector_column_indexer.h"
@@ -636,6 +638,74 @@ TEST_F(SegmentHelperTest, QuantizedIvfClosesRawFlatBeforeBuildingIndex) {
       EXPECT_TRUE(quantized.close().ok());
     }
   }
+}
+
+TEST_F(SegmentHelperTest, StreamingIvfReusesOnlyCompatibleUnfilteredBase) {
+  constexpr uint32_t dim = 128;
+  auto params = std::make_shared<IVFIndexParams>(MetricType::L2, 4, 2);
+  params->set_streaming(true);
+  FieldSchema field("v", DataType::VECTOR_FP32, dim, false, params);
+  auto flat = field;
+  flat.set_index_params(FlatIndexParams(MetricType::L2));
+  auto source =
+      std::make_shared<VectorColumnIndexer>(col_path + "/source", flat);
+  auto tail = std::make_shared<VectorColumnIndexer>(col_path + "/tail", flat);
+  ASSERT_TRUE(source->open({true, true}).ok());
+  ASSERT_TRUE(tail->open({true, true}).ok());
+  for (uint32_t i = 0; i < 80; ++i) {
+    std::vector<float> v(dim, float(i));
+    ASSERT_TRUE(
+        (i < 64 ? source : tail)
+            ->insert({vector_column_params::DenseVector{v.data()}}, i % 64)
+            .ok());
+  }
+  VectorColumnIndexer::Ptr base;
+  ASSERT_TRUE(SegmentHelper::MergeWithOptionalReuse(col_path + "/base", field,
+                                                    {source}, nullptr, 1, &base)
+                  .ok());
+  ASSERT_EQ(64U, base->doc_count());
+  auto check = [&](const std::string &name, const FieldSchema &output,
+                   const IndexFilter::Ptr &filter, uint32_t appended) {
+    SCOPED_TRACE(name);
+    const auto path = col_path + "/" + name;
+    auto status = SegmentHelper::MergeWithOptionalReuse(
+        path, output, {base, tail}, filter, 2, nullptr);
+    ASSERT_TRUE(status.ok()) << status.message();
+    auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_TRUE(storage);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, false));
+    auto dir = storage->get("ivf.stream.v1.counts");
+    ASSERT_TRUE(dir);
+    std::vector<uint32_t> counts(dir->data_size() / sizeof(uint32_t));
+    ASSERT_EQ(dir->data_size(), dir->fetch(0, counts.data(), dir->data_size()));
+    EXPECT_EQ(appended, std::accumulate(counts.begin(), counts.end(), 0U));
+    ASSERT_EQ(0, storage->close());
+    VectorColumnIndexer merged(path, output);
+    ASSERT_TRUE(merged.open({true, false, true}).ok());
+    ASSERT_EQ(filter ? 79U : 80U, merged.doc_count());
+    auto last = merged.fetch(merged.doc_count() - 1);
+    ASSERT_TRUE(last.has_value());
+    const std::vector<float> expected(dim, 79.f);
+    EXPECT_EQ(
+        std::get<vector_column_params::DenseVectorBuffer>(last->vector_buffer)
+            .data,
+        std::string(reinterpret_cast<const char *>(expected.data()),
+                    dim * sizeof(float)));
+    EXPECT_TRUE(merged.close().ok());
+  };
+  check("append", field, nullptr, 16);
+  check("purge", field,
+        EasyIndexFilter::Create([](uint64_t id) { return id == 0; }), 0);
+  auto other = field;
+  auto changed = *params;
+  changed.set_n_list(5);
+  other.set_index_params(changed);
+  check("changed", other, nullptr, 0);
+  EXPECT_EQ(64U, base->doc_count());
+  EXPECT_TRUE(base->close().ok());
+  EXPECT_TRUE(source->close().ok());
+  EXPECT_TRUE(tail->close().ok());
 }
 
 struct SegmentCompactReuseParam {

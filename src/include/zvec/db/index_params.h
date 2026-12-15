@@ -712,12 +712,13 @@ class ZVEC_API IVFIndexParams : public VectorIndexParams {
                  int n_iters = core_interface::kDefaultIvfNumIterations,
                  bool use_soar = core_interface::kDefaultIvfUseSoar,
                  QuantizeType quantize_type = QuantizeType::UNDEFINED,
-                 QuantizerParam quantizer_param = {})
+                 QuantizerParam quantizer_param = {}, bool streaming = false)
       : VectorIndexParams(IndexType::IVF, metric_type, quantize_type,
                           quantizer_param),
         n_list_(n_list),
         n_iters_(n_iters),
-        use_soar_(use_soar) {}
+        use_soar_(use_soar),
+        streaming_(streaming) {}
 
   using OPtr = std::shared_ptr<IVFIndexParams>;
 
@@ -727,7 +728,7 @@ class ZVEC_API IVFIndexParams : public VectorIndexParams {
   Ptr clone() const override {
     return std::make_shared<IVFIndexParams>(metric_type_, n_list_, n_iters_,
                                             use_soar_, quantize_type_,
-                                            quantizer_param_);
+                                            quantizer_param_, streaming_);
   }
 
   std::string to_string() const override {
@@ -736,7 +737,9 @@ class ZVEC_API IVFIndexParams : public VectorIndexParams {
     std::ostringstream oss;
     oss << base_str << ",n_list:" << n_list_ << ",n_iters:" << n_iters_
         << ",enable_rotate:"
-        << (quantizer_param_.enable_rotate() ? "true" : "false") << "}";
+        << (quantizer_param_.enable_rotate() ? "true" : "false");
+    if (streaming_) oss << ",streaming:true";
+    oss << "}";
     return oss.str();
   }
 
@@ -756,6 +759,13 @@ class ZVEC_API IVFIndexParams : public VectorIndexParams {
     n_iters_ = n_iters;
   }
 
+  bool streaming() const {
+    return streaming_;
+  }
+  void set_streaming(bool enabled) {
+    streaming_ = enabled;
+  }
+
   bool use_soar() const {
     return use_soar_;
   }
@@ -770,6 +780,8 @@ class ZVEC_API IVFIndexParams : public VectorIndexParams {
                static_cast<const IVFIndexParams &>(other).metric_type() &&
            n_list_ == static_cast<const IVFIndexParams &>(other).n_list_ &&
            n_iters_ == static_cast<const IVFIndexParams &>(other).n_iters_ &&
+           streaming_ ==
+               static_cast<const IVFIndexParams &>(other).streaming_ &&
            use_soar_ == static_cast<const IVFIndexParams &>(other).use_soar_ &&
            quantize_type() ==
                static_cast<const IVFIndexParams &>(other).quantize_type() &&
@@ -781,6 +793,7 @@ class ZVEC_API IVFIndexParams : public VectorIndexParams {
   int n_list_;
   int n_iters_;
   bool use_soar_;
+  bool streaming_;
 };
 
 class ZVEC_API DiskAnnIndexParams : public VectorIndexParams {

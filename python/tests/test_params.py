@@ -209,6 +209,15 @@ class TestFlatIndexParam:
 # Ivf Index Param Test Case
 # ----------------------------
 class TestIVFIndexParam:
+    def test_streaming_round_trip(self):
+        import pickle
+
+        assert not IVFIndexParam().streaming
+        params = IVFIndexParam(streaming=True)
+        restored = pickle.loads(pickle.dumps(params))
+        assert restored.streaming
+        assert restored.to_dict()["streaming"]
+
     def test_rabitq_round_trip(self):
         import pickle
 

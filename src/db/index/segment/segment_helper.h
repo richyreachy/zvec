@@ -294,12 +294,14 @@ class SegmentHelper {
   // CanReuseFirstIndexer), its file is copied to the
   // output path and opened in-place as the merge base. If `merged_indexer` is
   // non-null, it receives the opened indexer (caller owns Close()); otherwise
-  // the indexer is closed before returning.
+  // the indexer is closed before returning. A quantized base, when supplied,
+  // covers exactly the rows of the first raw input.
   static Status MergeWithOptionalReuse(
       const std::string &output_index_path, const FieldSchema &index_field,
       std::vector<VectorColumnIndexer::Ptr> source_indexers,
       const IndexFilter::Ptr &filter, int concurrency,
-      VectorColumnIndexer::Ptr *merged_indexer);
+      VectorColumnIndexer::Ptr *merged_indexer,
+      VectorColumnIndexer::Ptr quantized_base = nullptr);
 
   // Returns a FieldSchema clone whose index_params is ready for building the
   // quantize indexer.

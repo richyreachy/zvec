@@ -754,6 +754,7 @@ class IVFIndexParam(VectorIndexParam):
         use_soar: bool = False,
         quantize_type: zvec._zvec.typing.QuantizeType = ...,
         quantizer_param: QuantizerParam = ...,
+        streaming: bool = False,
     ) -> None:
         """
         Constructs an IVFIndexParam instance.
@@ -778,6 +779,8 @@ class IVFIndexParam(VectorIndexParam):
         Convert to dictionary with all fields
         """
 
+    @property
+    def streaming(self) -> bool: ...
     @property
     def n_iters(self) -> int:
         """

@@ -18,6 +18,7 @@
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/core/framework/index_framework.h>
+#include "ivf_chunks.h"
 #include "ivf_distance_calculator.h"
 #include "ivf_index_format.h"
 #include "ivf_params.h"
@@ -154,7 +155,20 @@ class IVFEntity {
 
   //! Retrieve the total vectors in the index
   size_t vector_count() const {
-    return header_.total_vector_count;
+    return header_.total_vector_count + (chunks_ ? chunks_->count() : 0);
+  }
+
+  bool has_chunks() const {
+    return chunks_ != nullptr;
+  }
+
+  int append(uint32_t list, uint64_t key, const void *code) {
+    if (!chunks_) return IndexError_Unsupported;
+    uint32_t id;
+    int ret = key_to_id(key, &id);
+    if (ret != 0) return ret;
+    if (id != UINT32_MAX) return IndexError_Duplicate;
+    return chunks_->append(list, key, code);
   }
 
   //! Retrieve the inverted list count
@@ -234,6 +248,7 @@ class IVFEntity {
 
   //! Retrieve the key by local id
   uint64_t get_key(size_t id) const {
+    if (chunks_ && id >= header_.total_vector_count) return chunks_->key(id);
     IndexStorage::MemoryBlock data;
     const size_t offset = id * sizeof(uint64_t);
     const size_t size = sizeof(uint64_t);
@@ -247,7 +262,7 @@ class IVFEntity {
 
   //! Test whether the sorted-rank to local-id mapping is available.
   bool has_key_order_mapping() const {
-    return mapping_ != nullptr;
+    return mapping_ != nullptr && (!chunks_ || chunks_->count() == 0);
   }
 
   //! Fetch a range from the key-order mapping (sorted rank -> local_id).
@@ -426,6 +441,10 @@ class IVFEntity {
   //! Load the header segment
   int load_header(const IndexStorage::Pointer &container);
 
+  std::shared_ptr<IVFChunks> chunks_;
+  int scan_chunks(size_t list, const IndexFilter *filter, uint32_t *scanned,
+                  IndexDocumentHeap *heap, IndexContext::Stats *stats,
+                  const CandidateVisitor &visitor) const;
   int load_quantizer(const IndexStorage::Pointer &container);
 
   size_t posting_read_size(size_t offset, size_t blocks, size_t items) const;
