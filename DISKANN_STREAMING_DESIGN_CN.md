@@ -50,30 +50,7 @@
 
 Core 直接写入目标索引，追加成功后即可查询。Collection 先通过 Flat 尾段提供查询，执行 `optimize` 时再将数据合入目标索引。
 
-```mermaid
-flowchart TB
-    A(["新向量"]) --> B["Core 直接写入"]
-    A --> C["Collection 写入 Flat 尾段"]
-
-    B --> D{"索引状态"}
-    D -->|新建| E["DiskANN 初始化空图<br/>IVF 加载或训练聚类中心"]
-    D -->|续写| F["打开已有可写索引<br/>恢复数据和参数"]
-    E --> G["Streamer 按需分配 chunk"]
-    F --> G
-    G --> H["DiskANN 插入节点并更新邻接表<br/>IVF 追加到目标倒排列表"]
-    H --> I["更新发布计数，新向量可查"]
-
-    C --> J["新向量可通过 Flat 查询"]
-    J -->|optimize| K{"首段复用条件"}
-    K -->|满足| L["复制首段，打开副本<br/>通过 Streamer 追加尾段向量"]
-    K -->|首次构建或不满足| M["用全部有效向量<br/>构建目标索引"]
-    L --> N["刷盘并校验目标段"]
-    M --> N
-    N -->|通过| O["发布目标段，查询切换到新索引"]
-
-    classDef ready fill:#e6f6ed,stroke:#28845e,color:#124e38
-    class I,J,O ready
-```
+![Core 与 Collection 的流式写入流程](docs/streaming/Streaming-Write-Flow.png)
 
 ### 3.1 从零开始流式构建索引
 
@@ -113,6 +90,10 @@ zvec-grep 接入上述流程时，需要使用支持 Streamer 的 zvec 版本，
 1. **定位写入位置。** 索引根据已有记录数算出块号和块内槽位。如果本次写入涉及的块都有空位，直接使用已有空间，文件大小保持不变。
 2. **分配新块。** 首次写入或原块写满时，索引向存储层申请新段。存储层将所需字节数按页向上对齐，在文件末尾预留整块空间，并在段目录中登记新段。目录写满时，在文件末尾追加新的目录区，由旧目录指向它，已有数据无需搬迁。
 3. **写入并发布。** 新块分配后，预留空间还没有有效记录。索引写完本条数据并完成必要的索引更新后，才更新发布计数。下一条记录优先使用块内剩余空间。
+
+![DiskANN 流式索引的 Chunk 布局](docs/streaming/DiskANN-Chunk-Layout.png)
+
+![IVF 流式索引的 Chunk 布局](docs/streaming/IVF-Chunk-Layout.png)
 
 ## 五、写入流程与查询可见性
 
