@@ -68,7 +68,7 @@ Core 直接写入目标索引，追加成功后即可查询。Collection 先通�
 
 ### 3.3 Collection 段合并与增量写入
 
-![DiskANN 从零开始写入，Core 从空图直接追加，Collection 从空集合写入 Flat 段并在优化时建图和合并](docs/streaming/DiskANN-From-Empty.png)
+![流式写入](docs/streaming/DiskANN-From-Empty.png)
 
 **首次建索引。** Collection 先将向量写入可查询的 Flat 段。首次通过 `optimize` 构建目标索引时，DiskANN 用保留的向量从空图开始建图，IVF 用这些向量训练聚类中心并生成基础倒排列表。DiskANN 当前仍使用零中心，首次建图时以向量均值初始化中心的方案见第 7.1 节，尚未启用。
 
