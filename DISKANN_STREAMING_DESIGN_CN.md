@@ -22,7 +22,9 @@
 
 **写入。** 创建流式文件时，存储层在文件开头的段目录中登记 `IndexStreamVersion`。
 
-**读取。** 打开文件时，Core 在段目录中查找 `IndexStreamVersion`。找到后，按登记的位置读取版本号，结合索引类型选择读取器，无需逐个扫描 chunk。修改 `streaming` 配置不会改变已有文件的格式。
+**读取。** 打开文件时，Core 在段目录中查找 `IndexStreamVersion`，并读取版本号。
+
+修改 `streaming` 配置不会改变已有文件的格式。
 
 | **`IndexStreamVersion`** | **打开方式** |
 | :---: | :---: |
