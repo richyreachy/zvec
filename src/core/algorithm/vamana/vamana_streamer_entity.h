@@ -22,8 +22,8 @@
 #include <sparsehash/dense_hash_map>
 #include <zvec/ailego/container/heap.h>
 #include <zvec/core/framework/index_framework.h>
-#include "algorithm/hnsw/hnsw_chunk.h"
 #include "algorithm/hnsw/hnsw_entity.h"  // MmapMemoryBlock, BufferPoolMemoryBlock, NeighborsT
+#include "vamana_chunk_store.h"
 #include "vamana_entity.h"
 #include "vamana_params.h"
 
@@ -62,8 +62,7 @@ class VamanaStreamerEntity : public VamanaEntity {
   int update_neighbors(
       node_id_t id,
       const std::vector<std::pair<node_id_t, dist_t>> &neighbors) override;
-  void add_neighbor(node_id_t id, uint32_t size,
-                    node_id_t neighbor_id) override;
+  int add_neighbor(node_id_t id, uint32_t size, node_id_t neighbor_id) override;
   int dump(const IndexDumper::Pointer &dumper) override;
   void update_entry_point(node_id_t ep) override;
 
@@ -78,10 +77,10 @@ class VamanaStreamerEntity : public VamanaEntity {
     return dist_loaded_;
   }
   const dist_t *get_neighbor_dists(node_id_t id) const override;
-  void update_neighbor_dists(
+  int update_neighbor_dists(
       node_id_t id,
       const std::vector<std::pair<node_id_t, dist_t>> &neighbors) override;
-  void set_neighbor_dist(node_id_t id, uint32_t idx, dist_t dist) override;
+  int set_neighbor_dist(node_id_t id, uint32_t idx, dist_t dist) override;
 
   virtual VamanaStorageMode storage_mode() const {
     return VamanaStorageMode::kMmap;
@@ -92,7 +91,9 @@ class VamanaStreamerEntity : public VamanaEntity {
   }
 
  public:
-  VamanaStreamerEntity(IndexStreamer::Stats &stats);
+  explicit VamanaStreamerEntity(IndexStreamer::Stats &stats);
+  VamanaStreamerEntity(IndexStreamer::Stats &stats,
+                       VamanaChunkStore::Pointer chunks);
   ~VamanaStreamerEntity() override;
 
   const void *get_vector_by_key(key_t key) const override {
@@ -172,7 +173,7 @@ class VamanaStreamerEntity : public VamanaEntity {
 
  protected:
   inline void sync_node_chunks(size_t idx) const {
-    sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, idx, &node_chunks_);
+    sync_chunks(VamanaChunkStore::Kind::kNodes, idx, &node_chunks_);
   }
 
  protected:
@@ -188,7 +189,7 @@ class VamanaStreamerEntity : public VamanaEntity {
                        std::shared_ptr<ailego::SharedMutex> &keys_map_lock,
                        const HashMapPointer<key_t, node_id_t> &keys_map,
                        std::vector<Chunk::Pointer> &&node_chunks,
-                       const ChunkBroker::Pointer &broker)
+                       const VamanaChunkStore::Pointer &broker)
       : stats_(stats),
         chunk_size_(chunk_size),
         node_index_mask_bits_(node_index_mask_bits),
@@ -207,7 +208,7 @@ class VamanaStreamerEntity : public VamanaEntity {
   //! Lazy chunk synchronization: fetches chunks from broker when needed.
   //! Protected by node_chunks_mutex_ to synchronize with add_vector's
   //! emplace_back during concurrent build.
-  void sync_chunks(ChunkBroker::ChunkType type, size_t idx,
+  void sync_chunks(VamanaChunkStore::Kind type, size_t idx,
                    std::vector<Chunk::Pointer> *chunks) const {
     if (ailego_likely(idx < chunks->size())) {
       return;
@@ -228,14 +229,14 @@ class VamanaStreamerEntity : public VamanaEntity {
       node_id_t id) const {
     uint32_t chunk_idx = id >> node_index_mask_bits_;
     uint32_t offset = (id & node_index_mask_) * node_size();
-    sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, chunk_idx, &node_chunks_);
+    sync_chunks(VamanaChunkStore::Kind::kNodes, chunk_idx, &node_chunks_);
     return std::make_pair(chunk_idx, offset);
   }
 
   inline std::pair<uint32_t, uint32_t> get_key_chunk_loc(node_id_t id) const {
     uint32_t chunk_idx = id >> node_index_mask_bits_;
     uint32_t offset = (id & node_index_mask_) * node_size() + vector_size();
-    sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, chunk_idx, &node_chunks_);
+    sync_chunks(VamanaChunkStore::Kind::kNodes, chunk_idx, &node_chunks_);
     return std::make_pair(chunk_idx, offset);
   }
 
@@ -243,7 +244,7 @@ class VamanaStreamerEntity : public VamanaEntity {
     uint32_t chunk_idx = id >> node_index_mask_bits_;
     uint32_t offset =
         (id & node_index_mask_) * node_size() + vector_size() + sizeof(key_t);
-    sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, chunk_idx, &node_chunks_);
+    sync_chunks(VamanaChunkStore::Kind::kNodes, chunk_idx, &node_chunks_);
     ailego_assert_abort(chunk_idx < node_chunks_.size(), "invalid chunk idx");
     return std::make_pair(node_chunks_[chunk_idx].get(), offset);
   }
@@ -257,7 +258,7 @@ class VamanaStreamerEntity : public VamanaEntity {
   }
 
   void sync_dist_chunks(size_t idx) const {
-    sync_chunks(ChunkBroker::CHUNK_TYPE_NEIGHBOR_DIST, idx, &dist_chunks_);
+    sync_chunks(VamanaChunkStore::Kind::kEdgeDistances, idx, &dist_chunks_);
   }
 
   int ensure_dist_chunk_for(uint32_t chunk_index);
@@ -300,8 +301,7 @@ class VamanaStreamerEntity : public VamanaEntity {
     if (!broker_->dirty()) {
       return 0;
     }
-    auto header_chunk = broker_->get_chunk(ChunkBroker::CHUNK_TYPE_HEADER,
-                                           ChunkBroker::kDefaultChunkSeqId);
+    auto header_chunk = broker_->get_chunk(VamanaChunkStore::Kind::kHeader, 0);
     if (ailego_unlikely(!header_chunk)) {
       LOG_ERROR("get header chunk failed");
       return IndexError_Runtime;
@@ -329,7 +329,7 @@ class VamanaStreamerEntity : public VamanaEntity {
   mutable std::shared_ptr<ailego::SharedMutex> keys_map_lock_;
   HashMapPointer<key_t, node_id_t> keys_map_;
 
-  ChunkBroker::Pointer broker_;
+  VamanaChunkStore::Pointer broker_;
 
   //! Protects node_chunks_ against concurrent emplace_back from add_vector
   //! (writer) and sync_chunks from greedy_search (reader threads during build).
@@ -350,7 +350,7 @@ VamanaStreamerEntity::get_neighbors_typed<MmapMemoryBlock>(node_id_t id) const {
   uint32_t chunk_idx = id >> node_index_mask_bits_;
   uint32_t offset =
       (id & node_index_mask_) * node_size() + vector_size() + sizeof(key_t);
-  sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, chunk_idx, &node_chunks_);
+  sync_chunks(VamanaChunkStore::Kind::kNodes, chunk_idx, &node_chunks_);
   ailego_assert_with(chunk_idx < node_chunks_.size(), "invalid chunk idx");
   ailego_assert_with(offset < node_chunks_[chunk_idx]->data_size(),
                      "invalid chunk offset");
@@ -371,7 +371,7 @@ VamanaStreamerEntity::get_neighbors_typed<BufferPoolMemoryBlock>(
   uint32_t chunk_idx = id >> node_index_mask_bits_;
   uint32_t offset =
       (id & node_index_mask_) * node_size() + vector_size() + sizeof(key_t);
-  sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, chunk_idx, &node_chunks_);
+  sync_chunks(VamanaChunkStore::Kind::kNodes, chunk_idx, &node_chunks_);
   ailego_assert_with(chunk_idx < node_chunks_.size(), "invalid chunk idx");
   IndexStorage::MemoryBlock mem_block;
   size_t ret =
@@ -658,8 +658,7 @@ class VamanaContiguousStreamerEntity : public VamanaMmapStreamerEntity {
       node_id_t id,
       const std::vector<std::pair<node_id_t, dist_t>> &neighbors) override;
 
-  void add_neighbor(node_id_t id, uint32_t size,
-                    node_id_t neighbor_id) override;
+  int add_neighbor(node_id_t id, uint32_t size, node_id_t neighbor_id) override;
 
   ailego_force_inline TypedNeighbors get_neighbors_typed(node_id_t id) const {
     if (ailego_likely(graph_base_ != nullptr && id < graph_capacity_)) {

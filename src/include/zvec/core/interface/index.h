@@ -185,6 +185,9 @@ class ZVEC_CORE_API Index {
 
   uint32_t get_doc_count() const;
 
+  //! True only for a successfully opened, versioned chunk layout.
+  bool has_streaming_format() const;
+
   core::IndexStreamer::Pointer index_searcher();
 
   core::IndexProvider::Pointer create_index_provider() const;
@@ -197,6 +200,8 @@ class ZVEC_CORE_API Index {
   }
 
  protected:
+  int decode_dense_vector(const core::IndexStorage::MemoryBlock &vector_block,
+                          VectorDataBuffer *vector_data_buffer);
   int _sparse_fetch(const uint32_t doc_id,
                     VectorDataBuffer *vector_data_buffer);
   virtual int _dense_fetch(const uint32_t doc_id,
@@ -661,6 +666,9 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
 class ZVEC_CORE_API DiskAnnIndex : public Index {
  public:
   DiskAnnIndex() = default;
+  BaseIndexParam::Pointer get_param() const override {
+    return std::make_shared<DiskAnnIndexParam>(param_);
+  }
 
  protected:
   void release_build_input() override {

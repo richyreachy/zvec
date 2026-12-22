@@ -34,7 +34,8 @@ VamanaStreamer::~VamanaStreamer() {
 
 int VamanaStreamer::init(const IndexMeta &imeta, const ailego::Params &params) {
   meta_ = imeta;
-  meta_.set_streamer("VamanaStreamer", VamanaEntity::kRevision, params);
+  meta_.set_streamer(name().empty() ? "VamanaStreamer" : name(),
+                     VamanaEntity::kRevision, params);
 
   params.get(PARAM_VAMANA_STREAMER_MAX_INDEX_SIZE, &max_index_size_);
   params.get(PARAM_VAMANA_STREAMER_MAX_DEGREE, &max_degree_);
@@ -180,6 +181,11 @@ int VamanaStreamer::setup_entity() {
   return ret;
 }
 
+VamanaChunkStore::Pointer VamanaStreamer::create_chunk_store(
+    IndexStreamer::Stats &stats) {
+  return VamanaChunkStore::create_default(stats);
+}
+
 int VamanaStreamer::open(IndexStorage::Pointer stg) {
   LOG_INFO("VamanaStreamer open");
 
@@ -188,17 +194,20 @@ int VamanaStreamer::open(IndexStorage::Pointer stg) {
     return IndexError_NoReady;
   }
 
+  auto chunks = create_chunk_store(stats_);
   // Create entity based on storage type
   switch (stg->memory_block_type()) {
     case IndexStorage::MemoryBlock::MBT_BUFFERPOOL: {
-      entity_ = std::make_unique<VamanaBufferPoolStreamerEntity>(stats_);
+      entity_ =
+          std::make_unique<VamanaBufferPoolStreamerEntity>(stats_, chunks);
       break;
     }
     default: {
       if (use_contiguous_memory_) {
-        entity_ = std::make_unique<VamanaContiguousStreamerEntity>(stats_);
+        entity_ =
+            std::make_unique<VamanaContiguousStreamerEntity>(stats_, chunks);
       } else {
-        entity_ = std::make_unique<VamanaMmapStreamerEntity>(stats_);
+        entity_ = std::make_unique<VamanaMmapStreamerEntity>(stats_, chunks);
       }
       break;
     }
@@ -240,7 +249,9 @@ int VamanaStreamer::open(IndexStorage::Pointer stg) {
     cleanup_on_error();
     return ret;
   } else {
-    if (index_meta.dimension() != meta_.dimension() ||
+    if ((!index_meta.streamer_name().empty() &&
+         index_meta.streamer_name() != meta_.streamer_name()) ||
+        index_meta.dimension() != meta_.dimension() ||
         index_meta.element_size() != meta_.element_size() ||
         index_meta.metric_name() != meta_.metric_name() ||
         index_meta.data_type() != meta_.data_type()) {
@@ -537,6 +548,11 @@ IndexStreamer::Context::Pointer VamanaStreamer::create_context() const {
 }
 
 IndexProvider::Pointer VamanaStreamer::create_provider() const {
+  return create_provider(nullptr);
+}
+
+IndexProvider::Pointer VamanaStreamer::create_provider(
+    std::shared_ptr<const std::vector<node_id_t>> order) const {
   LOG_DEBUG("VamanaStreamer create provider");
   if (ailego_unlikely(state_ != STATE_OPENED || !entity_)) {
     LOG_ERROR("Open VamanaStreamer first before creating a provider");
@@ -551,7 +567,7 @@ IndexProvider::Pointer VamanaStreamer::create_provider() const {
   const bool budget_workspace =
       entity_->storage_mode() == VamanaStorageMode::kBufferPool;
   return IndexProvider::Pointer(new VamanaIndexProvider(
-      meta_, entity, "VamanaStreamer", budget_workspace));
+      meta_, entity, "VamanaStreamer", budget_workspace, std::move(order)));
 }
 
 int VamanaStreamer::update_context(VamanaContext *ctx) const {

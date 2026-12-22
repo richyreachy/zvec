@@ -20,6 +20,8 @@
 #include <zvec/core/interface/index.h>
 #if DISKANN_SUPPORTED
 #include "algorithm/diskann/diskann_params.h"
+#include "algorithm/vamana/vamana_params.h"
+#include "utility/index_stream_format.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
@@ -103,6 +105,23 @@ int DiskAnnIndex::create_and_init_streamer(const BaseIndexParam &param) {
   }
 
   param_ = dynamic_cast<const DiskAnnIndexParam &>(param);
+  if (param_.streaming) {
+    if (param_.max_degree <= 0 || param_.max_degree > 256 ||
+        param_.list_size <= 0 || param_.list_size > 2048)
+      return core::IndexError_InvalidArgument;
+    proxima_index_params_.set(core::PARAM_VAMANA_STREAMER_MAX_DEGREE,
+                              param_.max_degree);
+    proxima_index_params_.set(core::PARAM_VAMANA_STREAMER_SEARCH_LIST_SIZE,
+                              param_.list_size);
+    proxima_index_params_.set(core::PARAM_VAMANA_STREAMER_GET_VECTOR_ENABLE,
+                              true);
+    proxima_index_params_.set(core::PARAM_DISKANN_STREAM_DIMENSION,
+                              param_.dimension);
+    builder_.reset();
+    streamer_ = core::IndexFactory::CreateStreamer("DiskAnnMutableStreamer");
+    if (!streamer_) return core::IndexError_Unsupported;
+    return streamer_->init(proxima_index_meta_, proxima_index_params_);
+  }
   param_.max_degree = std::min(100, param_.max_degree);
   param_.list_size = std::min(100, param_.list_size);
   param_.pq_chunk_num = std::min(1024, param_.pq_chunk_num);
@@ -173,6 +192,14 @@ int DiskAnnIndex::open(const std::string &file_path,
                         : streamer_->init(meta, proxima_index_params_);
     if (ret != 0) return ret;
   }
+  auto open_streaming = [&]() {
+    const int ret = open_with_session(file_path, storage_options,
+                                      std::move(next_session));
+    if (ret == 0) is_trained_ = true;  // searchable before the first insert
+    return ret;
+  };
+  if (param_.streaming && !storage_options.read_only) return open_streaming();
+
   core::IndexStorage::Pointer storage;
   ailego::Params storage_params;
   switch (storage_options.type) {
@@ -222,6 +249,21 @@ int DiskAnnIndex::open(const std::string &file_path,
       LOG_ERROR("Failed to open storage, path: %s, err: %s", next_path.c_str(),
                 core::IndexError::What(ret));
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+    }
+    bool streaming = false;
+    ret = core::IndexStreamFormat::read(*storage, &streaming);
+    if (ret != 0) return ret;
+    if (streaming != param_.streaming) {
+      if (!storage_options.read_only) return core::IndexError_Mismatch;
+      auto actual = param_;
+      actual.streaming = streaming;
+      ret = create_and_init_streamer(actual);
+      if (ret != 0) return ret;
+    }
+    if (streaming) {
+      ret = storage->close();
+      if (ret != 0) return ret;
+      return open_streaming();
     }
     if (!streamer_) return core::IndexError_Runtime;
     ret = streamer_->open(storage);
@@ -277,6 +319,7 @@ int DiskAnnIndex::generate_holder() {
 }
 
 int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) try {
+  if (param_.streaming) return Index::add(vector, doc_id);
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (is_trained_ || build_stage_ != BuildStage::kCollecting) {
     LOG_ERROR("this diskann index is trained or has a pending build");
@@ -306,6 +349,7 @@ bool DiskAnnIndex::allow_deferred_dump_reads() const {
 }
 
 int DiskAnnIndex::train() try {
+  if (param_.streaming) return is_open_ ? 0 : core::IndexError_NoReady;
   if (is_trained_) return 0;
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (buffered_input_) buffered_input_->reset_status();
@@ -400,6 +444,11 @@ int DiskAnnIndex::dump_and_open() {
 
 int DiskAnnIndex::_dense_fetch(const uint32_t doc_id,
                                VectorDataBuffer *vector_data_buffer) try {
+  if (param_.streaming) {
+    core::IndexStorage::MemoryBlock block;
+    int ret = streamer_->get_vector(doc_id, block);
+    return ret == 0 ? decode_dense_vector(block, vector_data_buffer) : ret;
+  }
   if (is_trained_) {
     return Index::_dense_fetch(doc_id, vector_data_buffer);
   } else {
@@ -459,7 +508,8 @@ int DiskAnnIndex::_prepare_for_search(
   // at least topk to keep enough candidates for a correct result.
   ailego::Params params;
   params.set(
-      core::PARAM_DISKANN_SEARCHER_LIST_SIZE,
+      param_.streaming ? core::PARAM_VAMANA_STREAMER_EF
+                       : core::PARAM_DISKANN_SEARCHER_LIST_SIZE,
       std::max(diskann_search_param->topk, diskann_search_param->list_size));
   context->update(params);
 
@@ -469,6 +519,7 @@ int DiskAnnIndex::_prepare_for_search(
 int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
                         const IndexFilter &filter,
                         const MergeOptions &options) try {
+  if (param_.streaming) return Index::merge(indexes, filter, options);
   if (indexes.empty()) return 0;
   if (is_trained_ || build_stage_ == BuildStage::kDumped) {
     return core::IndexError_Unsupported;

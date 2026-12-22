@@ -31,7 +31,8 @@ namespace core {
 template <typename EntityType>
 int VamanaAlgorithm<EntityType>::add_node(node_id_t id, VamanaContext *ctx) {
   // Lazily initialize distance storage on first insert
-  entity_.ensure_dist_storage();
+  int storage_ret = entity_.ensure_dist_storage();
+  if (storage_ret != 0) return storage_ret;
 
   spin_lock_.lock();
   auto entry_point = entity_.entry_point();
@@ -68,13 +69,16 @@ int VamanaAlgorithm<EntityType>::add_node(node_id_t id, VamanaContext *ctx) {
   auto pruned_neighbors = ctx->prune_result();
 
   // Step 3: Update the new node's neighbor list and distances
-  entity_.update_neighbors(id, pruned_neighbors);
-  entity_.update_neighbor_dists(id, pruned_neighbors);
+  {
+    std::lock_guard<std::mutex> lock(storage_mutex_);
+    ret = entity_.update_neighbors(id, pruned_neighbors);
+    if (ret != 0) return ret;
+    ret = entity_.update_neighbor_dists(id, pruned_neighbors);
+    if (ret != 0) return ret;
+  }
 
-  // Step 4: Reverse-link updates
-  update_neighbors_and_reverse_links(id, pruned_neighbors, ctx);
-
-  return 0;
+  // No other node can reach id before its first reverse link.
+  return update_neighbors_and_reverse_links(id, pruned_neighbors, ctx);
 }
 
 // ============================================================================
@@ -390,7 +394,8 @@ void fast_greedy_search(const EntityType &entity, HeapType &pool,
 template <typename EntityType, typename MemBlockType, typename FilterFn>
 void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
                              VamanaDistCalculator &dc, node_id_t entry_point,
-                             FilterFn &&filter) {
+                             FilterFn &&filter,
+                             const VamanaAlgorithmBase *writer = nullptr) {
   const uint32_t prefetch_offset = ctx->po();
   const size_t vector_lines =
       ailego_cache_line_count(entity.vector_data_size());
@@ -441,7 +446,9 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
 
     candidates.pop();
 
-    // Expand neighbors using typed access (no virtual dispatch)
+    std::unique_lock<std::mutex> lock;
+    if (writer)
+      lock = std::unique_lock<std::mutex>(writer->neighbor_lock(current_node));
     const auto neighbors = entity.get_neighbors_typed(current_node);
     ailego_prefetch(neighbors.data);
 
@@ -465,6 +472,8 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
       neighbor_ids[unvisited_count++] = node;
     }
     if (unvisited_count == 0) continue;
+
+    if (lock.owns_lock()) lock.unlock();
 
     // Batch fetch vectors using typed access (reuse pre-allocated buffer)
     neighbor_vec_blocks.clear();
@@ -528,7 +537,8 @@ int VamanaAlgorithm<EntityType>::greedy_search(node_id_t entry_point,
     // Dispatched to dual_heap_greedy_search (plain batch_dist).
     auto run_with_filter = [&](auto &&filter) {
       dual_heap_greedy_search<EntityType, MemBlockType>(
-          entity, ctx, dc, entry_point, std::forward<decltype(filter)>(filter));
+          entity, ctx, dc, entry_point, std::forward<decltype(filter)>(filter),
+          use_pool ? nullptr : this);
     };
 
     if (index_filter.is_valid()) {
@@ -647,11 +657,11 @@ int VamanaAlgorithm<EntityType>::refine_node(node_id_t id, float alpha,
   robust_prune(id, candidates, alpha, entity_.max_degree(), ctx);
   auto pruned_neighbors = ctx->prune_result();
 
-  entity_.update_neighbors(id, pruned_neighbors);
-  entity_.update_neighbor_dists(id, pruned_neighbors);
-  update_neighbors_and_reverse_links(id, pruned_neighbors, ctx);
-
-  return 0;
+  ret = entity_.update_neighbors(id, pruned_neighbors);
+  if (ret != 0) return ret;
+  ret = entity_.update_neighbor_dists(id, pruned_neighbors);
+  if (ret != 0) return ret;
+  return update_neighbors_and_reverse_links(id, pruned_neighbors, ctx);
 }
 
 // ============================================================================
@@ -820,13 +830,15 @@ void VamanaAlgorithm<EntityType>::robust_prune(node_id_t id,
 // exceeds max_degree, prune it using RobustPrune.
 // ============================================================================
 template <typename EntityType>
-void VamanaAlgorithm<EntityType>::update_neighbors_and_reverse_links(
+int VamanaAlgorithm<EntityType>::update_neighbors_and_reverse_links(
     node_id_t id,
     const std::vector<std::pair<node_id_t, dist_t>> &new_neighbors,
     VamanaContext *ctx) {
   for (const auto &[neighbor_id, dist] : new_neighbors) {
-    reverse_update_neighbor(id, neighbor_id, dist, ctx);
+    int ret = reverse_update_neighbor(id, neighbor_id, dist, ctx);
+    if (ret != 0) return ret;
   }
+  return 0;
 }
 
 // ============================================================================
@@ -835,26 +847,29 @@ void VamanaAlgorithm<EntityType>::update_neighbors_and_reverse_links(
 // + the new one into a candidate set and RobustPrune.
 // ============================================================================
 template <typename EntityType>
-void VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
-                                                          node_id_t neighbor_id,
-                                                          dist_t dist,
-                                                          VamanaContext *ctx) {
-  std::lock_guard<std::mutex> lock(lock_pool_[neighbor_id & kLockMask]);
+int VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
+                                                         node_id_t neighbor_id,
+                                                         dist_t dist,
+                                                         VamanaContext *ctx) {
+  std::lock_guard<std::mutex> lock(neighbor_lock(neighbor_id));
 
   const Neighbors current_neighbors = entity_.get_neighbors(neighbor_id);
-  uint32_t current_size = current_neighbors.size();
   uint32_t max_deg = entity_.max_degree();
+  if (!current_neighbors.data || current_neighbors.size() > max_deg)
+    return IndexError_ReadData;
+  uint32_t current_size = current_neighbors.size();
 
   // Check if `id` is already a neighbor
   for (uint32_t i = 0; i < current_size; ++i) {
-    if (current_neighbors[i] == id) return;
+    if (current_neighbors[i] == id) return 0;
   }
 
   if (current_size < max_deg) {
     // Simply append and record distance
-    entity_.add_neighbor(neighbor_id, current_size, id);
-    entity_.set_neighbor_dist(neighbor_id, current_size, dist);
-    return;
+    std::lock_guard<std::mutex> storage_lock(storage_mutex_);
+    int ret = entity_.add_neighbor(neighbor_id, current_size, id);
+    if (ret != 0) return ret;
+    return entity_.set_neighbor_dist(neighbor_id, current_size, dist);
   }
 
   // Need to prune: collect current neighbors + new node into candidates
@@ -866,7 +881,11 @@ void VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
   prune_candidates.limit(max_deg + 1);
 
   // Add existing neighbors — use cached distances when available
-  const dist_t *cached_dists = entity_.get_neighbor_dists(neighbor_id);
+  const dist_t *cached_dists;
+  {
+    std::lock_guard<std::mutex> storage_lock(storage_mutex_);
+    cached_dists = entity_.get_neighbor_dists(neighbor_id);
+  }
   if (cached_dists != nullptr) {
     // Fast path: read distances from storage, no recomputation needed
     for (uint32_t i = 0; i < current_size; ++i) {
@@ -876,7 +895,7 @@ void VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
     // Fallback: compute distances (first time or dist storage not loaded)
     IndexStorage::MemoryBlock neighbor_block;
     if (ailego_unlikely(entity_.get_vector(neighbor_id, neighbor_block) != 0))
-      return;
+      return IndexError_ReadData;
     for (uint32_t i = 0; i < current_size; ++i) {
       node_id_t nbr = current_neighbors[i];
       const void *nbr_vec = entity_.get_vector(nbr);
@@ -894,8 +913,10 @@ void VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
 
   // Update neighbor_id's neighbor list and distances
   const auto &prune_result = ctx->prune_result();
-  entity_.update_neighbors(neighbor_id, prune_result);
-  entity_.update_neighbor_dists(neighbor_id, prune_result);
+  std::lock_guard<std::mutex> storage_lock(storage_mutex_);
+  int ret = entity_.update_neighbors(neighbor_id, prune_result);
+  if (ret != 0) return ret;
+  return entity_.update_neighbor_dists(neighbor_id, prune_result);
 }
 
 // Explicit template instantiation for all entity types

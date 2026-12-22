@@ -28,6 +28,7 @@
 #include <zvec/core/interface/index.h>
 #include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/index_stream_format.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 
@@ -235,17 +236,21 @@ int CreateReformerFromConverterMeta(
 thread_local static std::array<core::IndexContext::Pointer,
                                (magic_enum::enum_count<IndexType>() - 1) * 2>
     context_list;
+// Static and mutable DiskANN use different context types under the same index
+// type.
+thread_local static std::weak_ptr<core::IndexStreamer> diskann_context_owner;
 
 
 bool Index::init_context() {
-  context_index_ = (magic_enum::enum_integer(param_.index_type) - 1) * 2 +
-                   static_cast<size_t>(is_sparse_);
-  if (context_list[context_index_] == nullptr) {
+  const bool diskann = param_.index_type == IndexType::kDiskAnn;
+  if (!context_list[context_index_] ||
+      (diskann && diskann_context_owner.lock() != streamer_)) {
     if ((context_list[context_index_] = streamer_->create_context()) ==
         nullptr) {
       LOG_ERROR("Failed to create context");
       return false;
     }
+    if (diskann) diskann_context_owner = streamer_;
   }
   return true;
 }
@@ -335,6 +340,13 @@ BaseIndexParam::Pointer Index::get_param() const {
 
 bool Index::is_trained() const {
   return is_trained_;
+}
+
+bool Index::has_streaming_format() const {
+  return is_open_ && storage_ &&
+         (param_.index_type == IndexType::kDiskAnn ||
+          param_.index_type == IndexType::kIVF) &&
+         storage_->has(core::IndexStreamFormat::kSegment);
 }
 
 uint32_t Index::get_doc_count() const {
@@ -601,6 +613,9 @@ int Index::init(const BaseIndexParam &param) {
   }
 
   is_sparse_ = param.is_sparse;
+  context_index_ = (magic_enum::enum_integer(param_.index_type) - 1) * 2 +
+                   static_cast<size_t>(is_sparse_);
+
   is_huge_page_ = param.is_huge_page;
 
   proxima_index_meta_.set_meta(param.data_type, param.dimension);
@@ -971,7 +986,6 @@ int Index::close() {
   // alive until another IVF search or thread exit.
   if (context_index_ < context_list.size()) {
     context_list[context_index_].reset();
-    context_index_ = std::numeric_limits<size_t>::max();
   }
   if (query_contexts_) {
     std::lock_guard<std::mutex> lock(query_contexts_->mutex);
@@ -1018,6 +1032,9 @@ int Index::flush() {
     LOG_ERROR("Failed to flush streamer");
     return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
   }
+  // Chunk streamers flush the storage under their writer lock. A second,
+  // unlocked flush could race the next append.
+  if (has_streaming_format()) return 0;
   if (const int ret = storage_->flush(); ailego_unlikely(ret != 0)) {
     LOG_ERROR("Failed to flush storage");
     return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
@@ -1217,6 +1234,12 @@ int Index::_dense_fetch(const uint32_t doc_id,
     LOG_ERROR("Failed to fetch vector, doc_id: %u", doc_id);
     return normalize_read_status(ret);
   }
+  return decode_dense_vector(vector_block, vector_data_buffer);
+}
+
+int Index::decode_dense_vector(
+    const core::IndexStorage::MemoryBlock &vector_block,
+    VectorDataBuffer *vector_data_buffer) {
   const void *vector = vector_block.data();
 
   DenseVectorBuffer dense_vector_buffer;

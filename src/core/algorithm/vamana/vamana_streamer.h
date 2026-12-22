@@ -45,6 +45,8 @@ class VamanaStreamer : public IndexStreamer {
   Context::Pointer create_context() const override;
 
   IndexProvider::Pointer create_provider() const override;
+  IndexProvider::Pointer create_provider(
+      std::shared_ptr<const std::vector<node_id_t>> order) const;
 
   int add_impl(uint64_t pkey, const void *query, const IndexQueryMeta &qmeta,
                Context::Pointer &context) override;
@@ -118,7 +120,50 @@ class VamanaStreamer : public IndexStreamer {
 
   void print_debug_info() override;
 
- private:
+ protected:
+  virtual VamanaChunkStore::Pointer create_chunk_store(
+      IndexStreamer::Stats &stats);
+
+  VamanaStreamerEntity &graph() {
+    return *entity_;
+  }
+  const VamanaStreamerEntity &graph() const {
+    return *entity_;
+  }
+  std::mutex &neighbor_lock(node_id_t id) const {
+    return alg_->neighbor_lock(id);
+  }
+
+  // The caller owns the allocated row and pins the chunk directory while
+  // Vamana builds its outgoing edges and updates reciprocal lists.
+  int link_node(node_id_t node, VamanaContext *ctx) try {
+    ctx->clear();
+    ctx->update_dist_calculator_distance(add_distance_, add_batch_distance_);
+    ctx->check_need_adjuct_ctx(entity_->doc_cnt());
+    int ret = alg_->add_node(node, ctx);
+    if (ret != 0) return ret;
+    return ctx->error() ? IndexError_Runtime : 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+
+  void record_insert() {
+    ++*stats_.mutable_added_count();
+    build_finalized_.store(false);
+  }
+
+  size_t docs_hard_limit() const {
+    return docs_hard_limit_;
+  }
+  uint32_t graph_magic() const {
+    return magic_;
+  }
+  float exact_graph_distance(const void *query, const void *vec) const {
+    float score;
+    search_distance_(vec, query, meta_.dimension(), &score);
+    return score;
+  }
+
   inline int check_params(const void *query,
                           const IndexQueryMeta &qmeta) const {
     if (ailego_unlikely(!query)) {
@@ -134,12 +179,12 @@ class VamanaStreamer : public IndexStreamer {
     return 0;
   }
 
+ private:
   int setup_entity();
   int update_context(VamanaContext *ctx) const;
   int finalize_build_locked(const std::atomic<bool> *stop_flag = nullptr);
   void update_entry_point_to_medoid();
 
- private:
   enum State { STATE_INIT = 0, STATE_INITED = 1, STATE_OPENED = 2 };
 
   class Stats : public IndexStreamer::Stats {
