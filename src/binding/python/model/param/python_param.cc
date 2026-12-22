@@ -68,6 +68,10 @@ static py::dict quantizer_param_to_dict(const QuantizerParam &params) {
   result["fast_scan"] = params.fast_scan();
   result["opq_iter"] = params.opq_iter();
   result["opq_pq_iter"] = params.opq_pq_iter();
+  result["total_bits"] = params.total_bits();
+  result["num_clusters"] = params.num_clusters();
+  result["sample_count"] = params.sample_count();
+  result["n_iters"] = params.n_iters();
   return result;
 }
 
@@ -450,6 +454,11 @@ Args:
       m, "QuantizerParam", R"pbdoc(
 Parameters for quantizer configuration.
 
+Encapsulates quantization-related settings such as enable_rotate.
+For RABITQ, the keyword-only parameters total_bits (1-9), num_clusters (1-65536),
+sample_count (0 uses all vectors), and n_iters configure training.
+For IVF, num_clusters/n_iters train the quantizer independently of the outer
+n_list/n_iters used to partition inverted lists.
 For HNSW/IVF PQ, configure subquantizers, code width, FastScan and learned OPQ.
 Quantizer settings must be valid even when PQ or rotation is disabled.
 
@@ -473,13 +482,34 @@ Examples:
     True
 )pbdoc");
   quantizer_param
-      .def(py::init<bool, int, int, bool, uint32_t, uint32_t>(),
+      .def(py::init([](bool rotate, int chunks, int pq_bits, bool fast_scan,
+                       uint32_t opq_iter, uint32_t opq_pq_iter, int bits,
+                       int clusters, int samples, int iters) {
+             auto q =
+                 std::make_shared<QuantizerParam>(QuantizerParam::ForRabitq(
+                     rotate, bits, clusters, samples, iters));
+             q->set_num_chunk(chunks);
+             q->set_num_bits(pq_bits);
+             q->set_fast_scan(fast_scan);
+             q->set_opq_iter(opq_iter);
+             q->set_opq_pq_iter(opq_pq_iter);
+             return q;
+           }),
            py::arg("enable_rotate") = quantizer_defaults.enable_rotate(),
            py::arg("num_chunk") = quantizer_defaults.num_chunk(),
            py::arg("num_bits") = quantizer_defaults.num_bits(),
            py::arg("fast_scan") = quantizer_defaults.fast_scan(),
            py::arg("opq_iter") = quantizer_defaults.opq_iter(),
-           py::arg("opq_pq_iter") = quantizer_defaults.opq_pq_iter())
+           py::arg("opq_pq_iter") = quantizer_defaults.opq_pq_iter(),
+           py::kw_only(),
+           py::arg("total_bits") = quantizer_defaults.total_bits(),
+           py::arg("num_clusters") = quantizer_defaults.num_clusters(),
+           py::arg("sample_count") = quantizer_defaults.sample_count(),
+           py::arg("n_iters") = quantizer_defaults.n_iters())
+      .def_property_readonly("total_bits", &QuantizerParam::total_bits)
+      .def_property_readonly("num_clusters", &QuantizerParam::num_clusters)
+      .def_property_readonly("sample_count", &QuantizerParam::sample_count)
+      .def_property_readonly("n_iters", &QuantizerParam::n_iters)
       .def_property_readonly("num_chunk", &QuantizerParam::num_chunk)
       .def_property_readonly("num_bits", &QuantizerParam::num_bits)
       .def_property_readonly("fast_scan", &QuantizerParam::fast_scan)
@@ -498,17 +528,21 @@ Examples:
             return quantizer_param_to_dict(self);
           },
           "Convert to dictionary with all fields")
-      .def("__repr__",
-           [](const QuantizerParam &self) -> std::string {
-             return "{\"enable_rotate\":" +
-                    std::string(self.enable_rotate() ? "true" : "false") +
-                    ", \"num_chunk\":" + std::to_string(self.num_chunk()) +
-                    ", \"num_bits\":" + std::to_string(self.num_bits()) +
-                    ", \"fast_scan\":" + std::to_string(self.fast_scan()) +
-                    ", \"opq_iter\":" + std::to_string(self.opq_iter()) +
-                    ", \"opq_pq_iter\":" + std::to_string(self.opq_pq_iter()) +
-                    "}";
-           })
+      .def(
+          "__repr__",
+          [](const QuantizerParam &self) -> std::string {
+            return "{\"enable_rotate\":" +
+                   std::string(self.enable_rotate() ? "true" : "false") +
+                   ", \"num_chunk\":" + std::to_string(self.num_chunk()) +
+                   ", \"num_bits\":" + std::to_string(self.num_bits()) +
+                   ", \"fast_scan\":" + std::to_string(self.fast_scan()) +
+                   ", \"opq_iter\":" + std::to_string(self.opq_iter()) +
+                   ", \"opq_pq_iter\":" + std::to_string(self.opq_pq_iter()) +
+                   ", \"total_bits\":" + std::to_string(self.total_bits()) +
+                   ", \"num_clusters\":" + std::to_string(self.num_clusters()) +
+                   ", \"sample_count\":" + std::to_string(self.sample_count()) +
+                   ", \"n_iters\":" + std::to_string(self.n_iters()) + "}";
+          })
       .def(
           "__eq__",
           [](const QuantizerParam &self, const py::object &other) {
@@ -518,19 +552,32 @@ Examples:
           py::is_operator())
       .def(py::pickle(
           [](const QuantizerParam &self) {
-            return py::make_tuple(self.enable_rotate(), self.num_chunk(),
+            return py::make_tuple(self.enable_rotate(), self.total_bits(),
+                                  self.num_clusters(), self.sample_count(),
+                                  self.n_iters(), self.num_chunk(),
                                   self.num_bits(), self.fast_scan(),
                                   self.opq_iter(), self.opq_pq_iter());
           },
           [](py::tuple t) {
-            if (t.size() != 1 && t.size() != 6)
-              throw std::runtime_error("Invalid state for QuantizerParam");
             if (t.size() == 1)
               return std::make_shared<QuantizerParam>(t[0].cast<bool>());
-            return std::make_shared<QuantizerParam>(
+            if (t.size() == 6) {
+              return std::make_shared<QuantizerParam>(
+                  t[0].cast<bool>(), t[1].cast<int>(), t[2].cast<int>(),
+                  t[3].cast<bool>(), t[4].cast<uint32_t>(),
+                  t[5].cast<uint32_t>());
+            }
+            if (t.size() != 10)
+              throw std::runtime_error("Invalid state for QuantizerParam");
+            auto q = std::make_shared<QuantizerParam>(QuantizerParam::ForRabitq(
                 t[0].cast<bool>(), t[1].cast<int>(), t[2].cast<int>(),
-                t[3].cast<bool>(), t[4].cast<uint32_t>(),
-                t[5].cast<uint32_t>());
+                t[3].cast<int>(), t[4].cast<int>()));
+            q->set_num_chunk(t[5].cast<int>());
+            q->set_num_bits(t[6].cast<int>());
+            q->set_fast_scan(t[7].cast<bool>());
+            q->set_opq_iter(t[8].cast<uint32_t>());
+            q->set_opq_pq_iter(t[9].cast<uint32_t>());
+            return q;
           }));
 
   // binding base vector index params
@@ -1242,10 +1289,10 @@ Examples:
   ivf_params
       .def(py::init([](MetricType metric_type, int n_list, int n_iters,
                        bool use_soar, QuantizeType quantize_type,
-                       QuantizerParam quantizer_param) {
+                       QuantizerParam quantizer_param, bool streaming) {
              return std::make_shared<IVFIndexParams>(
                  metric_type, n_list, n_iters, use_soar, quantize_type,
-                 quantizer_param);
+                 quantizer_param, streaming);
            }),
            py::arg("metric_type") = MetricType::IP,
            py::arg("n_list") = ivf_defaults.n_list(),
@@ -1253,6 +1300,7 @@ Examples:
            py::arg("use_soar") = ivf_defaults.use_soar(),
            py::arg("quantize_type") = QuantizeType::UNDEFINED,
            py::arg("quantizer_param") = QuantizerParam(),
+           py::arg("streaming") = false,
            R"pbdoc(
 Constructs an IVFIndexParam instance.
 
@@ -1262,6 +1310,7 @@ Args:
         Defaults to 1024.
     n_iters (int, optional): Number of k-means iterations during training.
         Defaults to 10.
+    streaming (bool, optional): Reuse trained FP32 IVF lists on compatible merges. Defaults to False.
     use_soar (bool, optional): Enable SOAR optimization. Defaults to False.
     quantize_type (QuantizeType, optional): Vector quantization type.
         Defaults to QuantizeType.UNDEFINED.
@@ -1273,6 +1322,7 @@ Args:
       .def_property_readonly(
           "n_iters", &IVFIndexParams::n_iters,
           "int: Number of k-means iterations during training.")
+      .def_property_readonly("streaming", &IVFIndexParams::streaming)
       .def_property_readonly("use_soar", &IVFIndexParams::use_soar,
                              "bool: Whether SOAR optimization is enabled.")
       .def(
@@ -1284,6 +1334,7 @@ Args:
             dict["n_list"] = self.n_list();
             dict["n_iters"] = self.n_iters();
             dict["use_soar"] = self.use_soar();
+            dict["streaming"] = self.streaming();
             dict["quantize_type"] =
                 quantize_type_to_string(self.quantize_type());
             dict["quantizer_param"] =
@@ -1299,6 +1350,7 @@ Args:
                     ", \"n_list\":" + std::to_string(self.n_list()) +
                     ", \"n_iters\":" + std::to_string(self.n_iters()) +
                     ", \"use_soar\":" + std::to_string(self.use_soar()) +
+                    ", \"streaming\":" + std::to_string(self.streaming()) +
                     ", \"quantize_type\":" +
                     quantize_type_to_string(self.quantize_type()) +
                     ", \"quantizer_param\":" +
@@ -1308,21 +1360,30 @@ Args:
            })
       .def(py::pickle(
           [](const IVFIndexParams &self) {
-            return py::make_tuple(
-                self.metric_type(), self.n_list(), self.n_iters(),
-                self.use_soar(), self.quantize_type(),
-                self.quantizer_param().enable_rotate(), self.quantizer_param());
+            return py::make_tuple(self.metric_type(), self.n_list(),
+                                  self.n_iters(), self.use_soar(),
+                                  self.quantize_type(), self.quantizer_param(),
+                                  self.streaming());
           },
           [](py::tuple t) {
-            if (t.size() != 5 && t.size() != 6 && t.size() != 7)
+            if (t.size() < 5 || t.size() > 7)
               throw std::runtime_error("Invalid state for IVFIndexParams");
-            QuantizerParam qp =
-                t.size() == 7
-                    ? t[6].cast<QuantizerParam>()
-                    : QuantizerParam(t.size() >= 6 ? t[5].cast<bool>() : false);
+            QuantizerParam qp;
+            bool streaming = false;
+            if (t.size() == 7 && py::isinstance<QuantizerParam>(t[5])) {
+              qp = t[5].cast<QuantizerParam>();
+              streaming = t[6].cast<bool>();
+            } else if (t.size() == 7) {
+              qp = t[6].cast<QuantizerParam>();
+            } else if (t.size() == 6) {
+              // Older six-field states stored enable_rotate at this position.
+              qp = py::isinstance<QuantizerParam>(t[5])
+                       ? t[5].cast<QuantizerParam>()
+                       : QuantizerParam(t[5].cast<bool>());
+            }
             return std::make_shared<IVFIndexParams>(
                 t[0].cast<MetricType>(), t[1].cast<int>(), t[2].cast<int>(),
-                t[3].cast<bool>(), t[4].cast<QuantizeType>(), qp);
+                t[3].cast<bool>(), t[4].cast<QuantizeType>(), qp, streaming);
           }));
 
   // DiskAnnIndexParams

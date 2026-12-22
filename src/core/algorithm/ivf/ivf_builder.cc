@@ -267,6 +267,7 @@ int IVFBuilder::cleanup() {
   cluster_params_.clear();
 
   labels_.clear();
+  centroid_source_.reset();
   centroid_index_.reset();
   searcher_centroid_index_.reset();
   holder_.reset();
@@ -341,6 +342,22 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
   }
   if (turbo_quantizer_) {
     candidate_meta.set_quantizer(std::string(), 0, ailego::Params());
+  }
+
+  if (centroid_source_ && !converter_ && centroid_num_vec_.size() == 1) {
+    auto candidate = std::make_shared<IVFCentroidIndex>();
+    int ret = candidate->reuse(centroid_source_,
+                               StripTrainingWorkspace(candidate_meta),
+                               centroid_num_vec_.front(), params_);
+    centroid_source_.reset();
+    if (ret == 0) {
+      converted_meta_ = std::move(candidate_meta);
+      centroid_index_ = std::move(candidate);
+      stats_.set_trained_costtime(timer.milli_seconds());
+      state_ = TRAINED;
+      return 0;
+    }
+    if (ret != IndexError_Mismatch) return ret;
   }
 
   ailego::Params train_params;
@@ -636,7 +653,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   }
 
-  ret = this->prepare_quantizer(threads.get(), budgeted);
+  ret = this->prepare_quantizer(threads, budgeted);
   ivf_check_error_code(ret);
 
   stats_.set_built_costtime(timer.milli_seconds());
@@ -1020,6 +1037,7 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
   }
 
   //! Dump inverted vectors
+  ivf_dumper->enable_block_scan(turbo_quantizer_);
   std::vector<uint32_t> dumped_ids;
   std::function<void(uint32_t)> record_dumped_id = [&](uint32_t) {};
   if (store_original_features_) {
@@ -1133,7 +1151,7 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
   return IndexError_NoMemory;
 }
 
-int IVFBuilder::prepare_quantizer(IndexThreads *threads, bool budgeted) {
+int IVFBuilder::prepare_quantizer(const IndexThreads::Pointer &threads, bool budgeted) {
   if (turbo_quantizer_) {
     if (turbo_quantizer_->require_train()) {
       auto input = source_holder_ ? source_holder_ : holder_;
@@ -1145,6 +1163,8 @@ int IVFBuilder::prepare_quantizer(IndexThreads *threads, bool budgeted) {
             budgeted ? ailego::AllocationBudget::kWorkspace
                      : ailego::AllocationBudget::kHeap,
             CreatePqScratch);
+      } else if (turbo_quantizer_->type() == turbo::QuantizeType::kRabit) {
+        ret = turbo_quantizer_->train(std::move(input), threads);
       } else {
         ret = turbo_quantizer_->train(std::move(input), thread_count_);
       }

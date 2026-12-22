@@ -152,6 +152,10 @@ class IVFIndexParamBuilder
     param->l2_index = std::make_shared<BaseIndexParam>(l2_index);
     return *this;
   }
+  IVFIndexParamBuilder &with_streaming(bool enabled = true) {
+    param->streaming = enabled;
+    return *this;
+  }
   IVFIndexParamBuilder &with_use_soar(bool use_soar) {
     param->use_soar = use_soar;
     return *this;

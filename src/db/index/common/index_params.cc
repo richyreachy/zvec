@@ -161,13 +161,31 @@ Status IvfRabitqIndexParams::validate() const {
 }
 
 Status IVFIndexParams::validate() const {
+  if (streaming_ && (use_soar_ || quantizer_param_.enable_rotate() ||
+                     (quantize_type_ != QuantizeType::UNDEFINED &&
+                      quantize_type_ != QuantizeType::RABITQ))) {
+    return Status::InvalidArgument(
+        "Streaming IVF requires plain or RaBitQ postings without SOAR or extra "
+        "rotation");
+  }
   if (auto s = VectorIndexParams::validate(); !s.ok()) {
     return s;
   }
   if (quantize_type_ == QuantizeType::RABITQ) {
-    return Status::InvalidArgument(
-        "IVF index does not support RABITQ quantization; use the dedicated "
-        "IVF_RABITQ index instead");
+    if (!streaming_) {
+      return Status::InvalidArgument(
+          "Non-streaming IVF does not support RABITQ quantization; use the "
+          "dedicated IVF_RABITQ index instead");
+    }
+    const auto &q = quantizer_param_;
+    if (n_list_ <= 0 || n_iters_ <= 0 || q.total_bits() < 1 ||
+        q.total_bits() > 9 || q.sample_count() < 0 || q.n_iters() <= 0 ||
+        !core_interface::IsValidRabitqClusterCount(q.num_clusters())) {
+      return Status::InvalidArgument(
+          "Streaming IVF requires positive list and iteration counts, "
+          "1-9 bits, 1-65536 clusters and a nonnegative sample count");
+    }
+    return validate_rabitq_params(metric_type_, q.total_bits());
   }
   return Status::OK();
 }

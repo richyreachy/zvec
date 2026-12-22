@@ -19,12 +19,16 @@
 #include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/ivf/ivf_builder.h"
+#include "algorithm/ivf/ivf_index_format.h"
 #include "algorithm/ivf/ivf_index_provider.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
+#include "utility/index_stream_format.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
@@ -33,9 +37,90 @@
 
 namespace zvec::core_interface {
 
+namespace {
+// FileDumper produces a sealed file. Copy the trained segments once into an
+// extensible mapping, then publish the complete base and empty tail directory.
+// Subsequent appends never rewrite the original segment bytes.
+int CreateStreamingBase(const std::string &source, const std::string &path) {
+  auto base = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+  auto output = core::IndexFactory::CreateStorage("MMapFileStorage");
+  if (!base || !output) return core::IndexError_NoExist;
+  int ret = base->init({});
+  if (ret != 0) return ret;
+  ret = base->open(source, false);
+  if (ret != 0) return ret;
+  core::InvertedIndexHeader header;
+  auto meta = base->get(core::IVF_INVERTED_HEADER_SEG_ID);
+  if (!meta || meta->fetch(0, &header, sizeof(header)) != sizeof(header) ||
+      !header.inverted_list_count)
+    return core::IndexError_InvalidFormat;
+  ailego::Params options;
+  options.set(core::MMAPFILE_STORAGE_SEGMENT_META_CAPACITY, 4096u);
+  ret = output->init(options);
+  if (ret != 0) return ret;
+  ailego::StagedPath staged;
+  if (!staged.prepare(path)) return core::IndexError_CreateFile;
+  ret = output->open(staged.path(), true);
+  if (ret != 0) return ret;
+  for (const auto &[name, input] : base->get_all()) {
+    if (output->has(name)) continue;  // storage creates its own version segment
+    const size_t len = input->data_size();
+    ret = output->append(name, std::max<size_t>(1, len));
+    if (ret != 0) return ret;
+    auto dest = output->get(name);
+    if (!dest) return core::IndexError_NoExist;
+    core::IndexStorage::MemoryBlock bytes;
+    if (len && (input->read(0, bytes, len) != len ||
+                dest->write(0, bytes.data(), len) != len))
+      return core::IndexError_WriteData;
+  }
+  std::vector<uint32_t> counts(header.inverted_list_count, 0);
+  const auto bytes = counts.size() * sizeof(uint32_t);
+  ret = core::IndexStreamFormat::write(*output);
+  if (ret != 0) return ret;
+  ret = output->append(core::IVFChunks::kPublished, bytes);
+  if (ret != 0) return ret;
+  auto dir = output->get(core::IVFChunks::kPublished);
+  if (!dir || dir->write(0, counts.data(), bytes) != bytes)
+    return core::IndexError_WriteData;
+  dir.reset();
+  ret = output->flush();
+  if (ret != 0) return ret;
+  ret = output->close();
+  if (ret != 0) return ret;
+  return staged.publish() ? 0 : core::IndexError_CreateFile;
+}
+}  // namespace
+
 int IVFIndex::create_and_init_converter_reformer(
     const QuantizerParam &param, const BaseIndexParam &index_param) {
   ivf_quantizer_.reset();
+  if (param.type == QuantizerType::kRabitq) {
+#if !RABITQ_SUPPORTED
+    return Index::create_and_init_converter_reformer(param, index_param);
+#else
+    const auto &ivf = dynamic_cast<const IVFIndexParam &>(index_param);
+    if (!ivf.streaming || param.enable_rotate || index_param.is_sparse ||
+        index_param.data_type != DataType::DT_FP32 ||
+        (index_param.metric_type != MetricType::kL2sq &&
+         index_param.metric_type != MetricType::kInnerProduct &&
+         index_param.metric_type != MetricType::kCosine)) {
+      return core::IndexError_Unsupported;
+    }
+    if (ivf.nlist <= 0 || ivf.niters <= 0 || ivf.use_soar)
+      return core::IndexError_InvalidArgument;
+    const auto *typed = dynamic_cast<const RabitqQuantizerParam *>(&param);
+    const RabitqQuantizerParam config = typed ? *typed : RabitqQuantizerParam{};
+    ivf_quantizer_ = core::IndexFactory::CreateQuantizer("RabitqQuantizer");
+    if (!ivf_quantizer_) return core::IndexError_NoExist;
+    const auto params = config.to_params();
+    const int ret = ivf_quantizer_->init(proxima_index_meta_, params);
+    if (ret != 0) return ret;
+    // IVF retains raw metadata for clustering; the builder owns code metadata.
+    proxima_index_meta_.set_quantizer("RabitqQuantizer", 0, params);
+    return 0;
+#endif
+  }
   // Clustering and centroid selection use the input vectors. Only the
   // inverted lists are encoded, after their centroid assignments are known.
   if (index_param.is_sparse ||
@@ -81,8 +166,20 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
   }
 
   param_ = dynamic_cast<const IVFIndexParam &>(param);
-  param_.nlist = std::max(1, std::min(1024, param_.nlist));
-  param_.niters = std::max(1, std::min(1024, param_.niters));
+  const bool use_rabitq = param_.quantizer_param &&
+                          param_.quantizer_param->type == QuantizerType::kRabitq;
+  if (param_.streaming &&
+      (param_.use_soar || !ivf_quantizer_ ||
+       param_.data_type != DataType::DT_FP32 ||
+       (param_.quantizer_param &&
+        param_.quantizer_param->type != QuantizerType::kNone &&
+        !use_rabitq))) {
+    return core::IndexError_Unsupported;
+  }
+  if (!use_rabitq) {
+    param_.nlist = std::max(1, std::min(1024, param_.nlist));
+    param_.niters = std::max(1, std::min(1024, param_.niters));
+  }
 
   proxima_index_params_.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT,
                             param_.nlist);
@@ -126,7 +223,8 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
   return 0;
 }
 
-int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
+int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage,
+                            bool read_only) {
   IndexMeta persisted;
   int ret =
       core::IndexHelper::DeserializeFromStorage(storage.get(), &persisted);
@@ -179,7 +277,11 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
   if (!streamer) return core::IndexError_NoExist;
   ret = streamer->init(persisted, proxima_index_params_);
   if (ret != 0) return ret;
-  ret = streamer->open(storage);
+  if (param_.streaming && !read_only &&
+      (!storage->has(core::IVFChunks::kPublished) ||
+       persisted.quantizer_name() != proxima_index_meta_.quantizer_name()))
+    return core::IndexError_Mismatch;
+  ret = streamer->open(storage, read_only || !param_.streaming);
   if (ret != 0) return ret;
   if (loaded.reformer_) {
     ret = loaded.reformer_->load(storage);
@@ -208,11 +310,25 @@ int IVFIndex::open(const std::string &file_path,
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
   }
+#if !RABITQ_SUPPORTED
+  if (storage_options.create_new && param_.quantizer_param &&
+      param_.quantizer_param->type == QuantizerType::kRabitq) {
+    return core::IndexError_Unsupported;
+  }
+#endif
+  if (param_.streaming && !storage_options.read_only &&
+      storage_options.type != StorageOptions::StorageType::kMMAP)
+    return core::IndexError_Unsupported;
   ailego::Params storage_params;
   const char *name;
   switch (storage_options.type) {
     case StorageOptions::StorageType::kMMAP:
-      name = "MMapFileReadStorage";
+      name = param_.streaming && !storage_options.read_only ? "MMapFileStorage"
+                                                : "MMapFileReadStorage";
+      storage_params.set(core::MMAPFILE_STORAGE_COPY_ON_WRITE,
+                         storage_options.copy_on_write);
+      storage_params.set(core::MMAPFILE_STORAGE_FORCE_FLUSH,
+                         storage_options.copy_on_write);
       break;
     case StorageOptions::StorageType::kBufferPool:
       // Populate the bounded page cache on demand after dump/reopen.
@@ -248,7 +364,7 @@ int IVFIndex::open(const std::string &file_path,
                 core::IndexError::What(ret));
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
-    ret = load_streamer(storage);
+    ret = load_streamer(storage, storage_options.read_only);
     if (ret != 0) return ret;
     is_trained_ = true;
   } else {
@@ -315,6 +431,7 @@ int IVFIndex::generate_holder() {
 
 int IVFIndex::add(const VectorData &vector, uint32_t doc_id) try {
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
+  if (is_trained_ && param_.streaming) return Index::add(vector, doc_id);
   if (is_trained_ || build_stage_ != BuildStage::kCollecting) {
     LOG_ERROR("this IVF index is trained or has a pending build");
     return core::IndexError_Runtime;
@@ -405,8 +522,12 @@ int IVFIndex::reset_builder() {
 
 int IVFIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
+    ailego::StagedPath temporary;
+    if (param_.streaming && !temporary.prepare(file_path_))
+      return core::IndexError_CreateFile;
     int ret = PublishDumpedIndex(
-        file_path_, [&](const core::IndexDumper::Pointer &dumper) -> int {
+        param_.streaming ? temporary.path() : file_path_,
+        [&](const core::IndexDumper::Pointer &dumper) -> int {
           int dump_ret = builder_->dump(dumper);
           if (const int status =
                   buffered_input_ ? buffered_input_->status() : 0;
@@ -423,6 +544,8 @@ int IVFIndex::dump_and_open() {
           }
           return 0;
         });
+    if (ret == 0 && param_.streaming)
+      ret = CreateStreamingBase(temporary.path(), file_path_);
     if (ret != 0) {
       core::ReleaseBuilderDeferredDumpCache(builder_.get());
       return ret;
@@ -455,7 +578,7 @@ int IVFIndex::dump_and_open() {
               core::IndexError::What(ret));
     return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
   }
-  ret = load_streamer(storage_);
+  ret = load_streamer(storage_, is_read_only_);
   if (ret != 0) return ret;
   is_trained_ = true;
   dumped_doc_count_.reset();
@@ -578,6 +701,20 @@ int IVFIndex::_prepare_for_search(
     return core::IndexError_Unsupported;
   }
 
+  // A thread may alternate between IVF files. Bind the correct reader before
+  // applying nprobe and scan options, as rebinding restores reader defaults.
+  auto *ctx = dynamic_cast<core::IVFSearcherContext *>(context.get());
+  auto *ivf = static_cast<core::IVFStreamer *>(streamer_.get());
+  if (!ctx || !ivf->owns_context(*ctx)) {
+    core::IndexContext::Pointer replacement;
+    int ret = ivf->create_context_with_status(replacement);
+    if (ret != 0) return ret;
+    context = std::move(replacement);
+    ctx = static_cast<core::IVFSearcherContext *>(context.get());
+  }
+  ctx->entity()->set_packed_scan_pruning(ivf_search_param->rabitq_pruning);
+  ctx->entity()->set_packed_scan_reuse_dot(
+      ivf_search_param->rabitq_reuse_coarse_dot);
   context->reset_threshold();
   context->set_topk(ivf_search_param->topk);
   context->set_fetch_vector(ivf_search_param->fetch_vector);
@@ -608,6 +745,21 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
     return 0;
   }
   if (is_trained_ || build_stage_ == BuildStage::kDumped) {
+    if (is_trained_ && param_.streaming && !is_read_only_ &&
+        !filter.is_valid()) {
+      // The reducer assigns new row IDs after the existing target rows.
+      // Reject incompatible decoded inputs before publishing any tail rows.
+      for (const auto &index : indexes) {
+        if (!index || index.get() == this)
+          return core::IndexError_InvalidArgument;
+        const auto source = index->get_param();
+        if (!source || source->is_sparse ||
+            source->data_type != param_.data_type ||
+            source->dimension != param_.dimension)
+          return core::IndexError_Mismatch;
+      }
+      return Index::merge(indexes, filter, options);
+    }
     // Dumping to a loaded or already-published index would overwrite its file
     // or drop its released build converter. Rebuilding requires a separate
     // target index.
@@ -632,6 +784,26 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
     return ret;
   }
   build_stage_ = BuildStage::kCollecting;
+  // Plain FP32/L2 centroids have no fitted input transform. Other layouts
+  // (including MIPS) must fit their converter and centroids together.
+  auto *base = dynamic_cast<IVFIndex *>(indexes.front().get());
+  if (param_.streaming && base && base != this && base->is_open_ &&
+      base->is_trained_ && !base->has_streaming_format() &&
+      !filter.is_valid() && param_.metric_type == MetricType::kL2sq &&
+      !param_.l1_index && !param_.l2_index && !base->param_.use_soar &&
+      !base->param_.l1_index && !base->param_.l2_index &&
+      param_.metric_type == base->param_.metric_type &&
+      param_.dimension == base->param_.dimension &&
+      param_.data_type == base->param_.data_type &&
+      param_.niters == base->param_.niters) {
+    auto *source = dynamic_cast<core::IVFStreamer *>(base->streamer_.get());
+    if (source && source->list_count() == static_cast<size_t>(param_.nlist)) {
+      auto segment = base->storage_->get(core::IVF_CENTROID_SEG_ID, 0);
+      if (!segment) return core::IndexError_InvalidFormat;
+      std::static_pointer_cast<core::IVFBuilder>(builder_)->set_centroid_source(
+          std::move(segment));
+    }
+  }
   int pre_ret = Index::merge(indexes, filter, options);
   if (pre_ret != 0) {
     return pre_ret;

@@ -185,6 +185,9 @@ class ZVEC_CORE_API Index {
 
   uint32_t get_doc_count() const;
 
+  //! True only for a successfully opened, versioned chunk layout.
+  bool has_streaming_format() const;
+
   core::IndexStreamer::Pointer index_searcher();
 
   core::IndexProvider::Pointer create_index_provider() const;
@@ -523,7 +526,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
   int generate_holder();
 
  private:
-  int load_streamer(const core::IndexStorage::Pointer &storage);
+  int load_streamer(const core::IndexStorage::Pointer &storage, bool read_only);
 
   std::shared_ptr<zvec::turbo::Quantizer> ivf_quantizer_{};
 

@@ -209,6 +209,33 @@ class TestFlatIndexParam:
 # Ivf Index Param Test Case
 # ----------------------------
 class TestIVFIndexParam:
+    def test_streaming_round_trip(self):
+        import pickle
+
+        assert not IVFIndexParam().streaming
+        params = IVFIndexParam(streaming=True)
+        restored = pickle.loads(pickle.dumps(params))
+        assert restored.streaming
+        assert restored.to_dict()["streaming"]
+
+    def test_rabitq_round_trip(self):
+        import pickle
+
+        param = IVFIndexParam(
+            metric_type=MetricType.COSINE,
+            n_list=32,
+            n_iters=7,
+            quantize_type=QuantizeType.RABITQ,
+            quantizer_param=QuantizerParam(
+                total_bits=9, sample_count=1024, num_clusters=4, n_iters=6
+            ),
+        )
+        restored = pickle.loads(pickle.dumps(param))
+        assert restored.to_dict() == param.to_dict()
+        assert restored.type == IndexType.IVF
+        assert restored.quantizer_param.total_bits == 9
+        assert restored.quantizer_param.sample_count == 1024
+
     def test_default(self):
         param = IVFIndexParam()
         assert param.metric_type == MetricType.IP

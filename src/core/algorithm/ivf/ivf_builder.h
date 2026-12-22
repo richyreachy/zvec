@@ -74,6 +74,12 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
     return stats_;
   }
 
+  // Seed only the assignment step. All postings are rebuilt from the
+  // merge inputs, and the source file stays read-only.
+  void set_centroid_source(IndexStorage::Segment::Pointer segment) {
+    centroid_source_ = std::move(segment);
+  }
+
   IVFCentroidIndex::Pointer centroid_index() const {
     return centroid_index_;
   }
@@ -300,7 +306,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   int validate_borrowed_source(bool check_layout = true) const;
 
   //! Prepare the quantizer for inverted index
-  int prepare_quantizer(IndexThreads *threads, bool budgeted);
+  int prepare_quantizer(const IndexThreads::Pointer &threads, bool budgeted);
 
   //! Quantize the centrods list
   int quantize_centroids();
@@ -384,6 +390,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
 
   std::vector<std::vector<uint32_t>> labels_{};
   std::mutex mutex_{};
+  IndexStorage::Segment::Pointer centroid_source_{};
   IVFCentroidIndex::Pointer centroid_index_{};
   IVFCentroidIndex::Pointer searcher_centroid_index_{};
   RandomAccessIndexHolder::Pointer holder_{};

@@ -17,6 +17,7 @@
 #include <ailego/pattern/defer.h>
 #include <core/quantizer/quantizer_params.h>
 #include <zvec/core/framework/index_framework.h>
+#include <zvec/core/framework/index_segment_storage.h>
 #include "algorithm/flat/flat_utility.h"
 #include "metric/metric_params.h"
 #include "quantizer/distance_quantizer.h"
@@ -757,6 +758,32 @@ int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list,
   return 0;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
+}
+
+int IVFCentroidIndex::reuse(const IndexStorage::Segment::Pointer &segment,
+                            const IndexMeta &target, size_t lists,
+                            const ailego::Params &params) {
+  auto container = std::make_shared<IndexSegmentStorage>(segment);
+  int ret = container->open(std::string(), false);
+  if (ret != 0) return ret;
+  index_building_ = true;
+  ret = load(container, params);
+  if (ret != 0) return ret;
+  if (reformer_ || meta_.metric_name() != target.metric_name() ||
+      meta_.data_type() != target.data_type() ||
+      meta_.dimension() != target.dimension() ||
+      meta_.element_size() != target.element_size())
+    return IndexError_Mismatch;
+
+  // dump() may be retried after the source has closed.
+  reused_data_.resize(segment->data_size());
+  if (segment->fetch(0, reused_data_.data(), reused_data_.size()) !=
+      reused_data_.size())
+    return IndexError_ReadData;
+  data_ = reused_data_.data();
+  size_ = reused_data_.size();
+  centroids_count_ = lists;
+  return 0;
 }
 
 int IVFCentroidIndex::load(const IndexStorage::Pointer &container,

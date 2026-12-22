@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "ivf_streamer.h"
+#include <cmath>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/framework/index_segment_storage.h>
 #include "ivf_centroid_index.h"
@@ -56,6 +57,10 @@ int IVFStreamer::cleanup() {
 }
 
 int IVFStreamer::open(IndexStorage::Pointer storage) {
+  return open(std::move(storage), true);
+}
+
+int IVFStreamer::open(IndexStorage::Pointer storage, bool read_only) {
   if (!storage) {
     LOG_ERROR("Invalid storage");
     return IndexError_InvalidArgument;
@@ -120,6 +125,7 @@ int IVFStreamer::open(IndexStorage::Pointer storage) {
   // quantizer was supplied. Legacy postings retain their original metric.
   quantizer_ = entity_->quantizer();
 
+  if (entity_->has_chunks() && !read_only) writable_storage_ = storage;
   magic_ = IndexContext::GenerateMagic();
 
   stats_.set_loaded_count(entity_->vector_count());
@@ -132,7 +138,47 @@ int IVFStreamer::open(IndexStorage::Pointer storage) {
   return 0;
 }
 
+int IVFStreamer::add_with_id_impl(uint32_t id, const void *data,
+                                  const IndexQueryMeta &meta,
+                                  Context::Pointer &ctx) {
+  return add_impl(id, data, meta, ctx);
+}
+
+int IVFStreamer::add_impl(uint64_t key, const void *data,
+                          const IndexQueryMeta &meta, Context::Pointer &) try {
+  if (!writable_storage_) return IndexError_Unsupported;
+  if (!data || key == UINT64_MAX || meta.data_type() != IndexMeta::DT_FP32 ||
+      meta.data_type() != meta_.data_type() ||
+      meta.dimension() != meta_.dimension() ||
+      meta.element_size() != meta_.element_size())
+    return IndexError_InvalidArgument;
+  const auto *values = static_cast<const float *>(data);
+  for (size_t i = 0; i < meta.dimension(); ++i) {
+    if (!std::isfinite(values[i])) return IndexError_InvalidArgument;
+  }
+  std::lock_guard lock(append_mutex_);
+  if (!append_context_) {
+    append_context_ = centroid_index_->create_context();
+    if (!append_context_) return IndexError_NoMemory;
+    append_context_->set_topk(1);
+  }
+  int ret = centroid_index_->search(data, meta, 1, append_context_);
+  if (ret != 0) return ret;
+  if (append_context_->result().empty()) return IndexError_NoExist;
+  const auto list = append_context_->result().front().key();
+  if (list >= entity_->inverted_list_count()) return IndexError_InvalidFormat;
+  std::string code(quantizer_->quantized_datapoint_vector_length(), '\0');
+  quantizer_->quantize_data(data, code.data());
+  ret = entity_->append(list, key, code.data());
+  if (ret == 0) ++*stats_.mutable_added_count();
+  return ret;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
 int IVFStreamer::unload() {
+  writable_storage_.reset();
+  append_context_.reset();
   magic_ = 0;
   centroid_index_.reset();
   entity_.reset();
@@ -206,13 +252,14 @@ int IVFStreamer::search_bf(
     auto &context_stats = ctx->mutable_stats(q);
     auto &heap = ctx->mutable_result_heap();
     heap.clear();
+    const auto visitor = ctx->candidate_visitor();
     if (p_keys) {
       ret = entity->search_by_p_keys(query, (*p_keys)[q], filter, &heap,
-                                     &context_stats);
+                                     &context_stats, visitor);
     } else if (!filter.is_valid()) {
-      ret = entity->search(query, &heap, &context_stats);
+      ret = entity->search(query, &heap, &context_stats, visitor);
     } else {
-      ret = entity->search(query, filter, &heap, &context_stats);
+      ret = entity->search(query, filter, &heap, &context_stats, visitor);
     }
     ivf_check_with_msg(ret, "Failed to search in entity for %s",
                        IndexError::What(ret));
@@ -282,6 +329,7 @@ int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
     auto &context_stats = ctx->mutable_stats(q);
     auto &heap = ctx->mutable_result_heap();
     heap.clear();
+    const auto visitor = ctx->candidate_visitor();
     size_t total_scan_count = 0;
     for (size_t i = 0;
          i < centroids.size() && total_scan_count < ctx->max_scan_count();
@@ -289,10 +337,11 @@ int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
       auto cid = centroids[i].key();
       uint32_t scan_count = 0;
       if (!filter.is_valid()) {
-        ret = entity->search(cid, query, &scan_count, &heap, &context_stats);
+        ret = entity->search(cid, query, &scan_count, &heap, &context_stats,
+                             visitor);
       } else {
         ret = entity->search(cid, query, filter, &scan_count, &heap,
-                             &context_stats);
+                             &context_stats, visitor);
       }
       ivf_check_with_msg(ret, "Failed to search in entity for %s",
                          IndexError::What(ret));

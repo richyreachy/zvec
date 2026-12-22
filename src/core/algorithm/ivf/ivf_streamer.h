@@ -14,6 +14,7 @@
 #ifndef __IVF_STREAMER_H__
 #define __IVF_STREAMER_H__
 
+#include <mutex>
 #include <zvec/core/framework/index_streamer.h>
 #include "ivf_centroid_index.h"
 #include "ivf_entity.h"
@@ -39,8 +40,16 @@ class IVFStreamer : public IndexStreamer {
   //! Load index from container
   int open(IndexStorage::Pointer storage) override;
 
+  int open(IndexStorage::Pointer storage, bool read_only) override;
+  int add_with_id_impl(uint32_t id, const void *data,
+                       const IndexQueryMeta &meta,
+                       Context::Pointer &context) override;
+  int add_impl(uint64_t key, const void *data, const IndexQueryMeta &meta,
+               Context::Pointer &context) override;
+
   int flush(uint64_t /*check_point*/) override {
-    return 0;
+    std::lock_guard lock(append_mutex_);
+    return writable_storage_ ? writable_storage_->flush() : 0;
   }
   int close() override {
     return this->unload();
@@ -96,6 +105,14 @@ class IVFStreamer : public IndexStreamer {
     return quantizer_;
   }
 
+  bool owns_context(const IVFSearcherContext &context) const {
+    return context.magic() == magic_;
+  }
+
+  size_t list_count() const {
+    return entity_ ? entity_->inverted_list_count() : 0;
+  }
+
   const IndexMeta &posting_meta() const {
     return entity_ ? entity_->meta() : meta_;
   }
@@ -142,6 +159,9 @@ class IVFStreamer : public IndexStreamer {
   turbo::Quantizer::Pointer quantizer_{};
   uint32_t bruteforce_threshold_{kDefaultBfThreshold};
   uint32_t magic_{0};
+  IndexStorage::Pointer writable_storage_;
+  std::mutex append_mutex_;
+  IndexSearcher::Context::Pointer append_context_;
   Stats stats_{};
   State searcher_state_{STATE_INIT};
 };

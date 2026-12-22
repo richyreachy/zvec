@@ -550,7 +550,16 @@ class ProximaEngineHelper {
         quantize_type.has_value()) {
       auto quantizer =
           core_interface::QuantizerParam::Create(quantize_type.value());
-      if (quantize_type.value() == core_interface::QuantizerType::kPQ) {
+      if (field_schema.index_params()->type() == IndexType::IVF &&
+          quantize_type.value() == core_interface::QuantizerType::kRabitq) {
+        auto rq = std::static_pointer_cast<core_interface::RabitqQuantizerParam>(
+            quantizer);
+        const auto &params = db_index_params->quantizer_param();
+        rq->total_bits = params.total_bits();
+        rq->num_clusters = params.num_clusters();
+        rq->sample_count = params.sample_count();
+        rq->niters = params.n_iters();
+      } else if (quantize_type.value() == core_interface::QuantizerType::kPQ) {
         auto pq = std::static_pointer_cast<core_interface::PqQuantizerParam>(
             quantizer);
         const auto &params = db_index_params->quantizer_param();
@@ -669,7 +678,7 @@ class ProximaEngineHelper {
         index_param_builder->with_n_list(db_index_params->n_list());
         index_param_builder->with_n_iters(db_index_params->n_iters());
         index_param_builder->with_use_soar(db_index_params->use_soar());
-
+        index_param_builder->with_streaming(db_index_params->streaming());
         return index_param_builder->build();
       }
 
