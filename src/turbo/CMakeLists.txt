@@ -87,7 +87,7 @@ if(NOT IOS AND NOT MSVC AND (AUTO_DETECT_ARCH OR ANDROID) AND
     "native kernels: ${ZVEC_TURBO_ARM_FP16_SUPPORTED}")
 endif()
 
-file(GLOB_RECURSE ALL_SRCS *.cc *.c *.h)
+file(GLOB_RECURSE ALL_SRCS CONFIGURE_DEPENDS *.cc *.c *.h)
 
 # Match the platform gate used by the dedicated RaBitQ indexes.
 if(NOT RABITQ_SUPPORTED)
@@ -303,6 +303,39 @@ if(NOT MSVC AND _TURBO_TARGET_ARCH STREQUAL "arm64" AND
         PROPERTIES COMPILE_FLAGS "-march=armv8-a")
 endif()
 
+# Beams have the same ISA requirements as the BatchTopK kernels.
+# Only the kernel sources get ISA flags. SearchHeap also needs to know which
+# implementations were built, since it visits their concrete types in callers.
+add_library(zvec_beam_config INTERFACE)
+# SearchHeap rejects translation units that did not receive these definitions.
+target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_CONFIGURED=1)
+get_source_file_property(_beam_baseline topk/batch_topk.cc COMPILE_OPTIONS)
+if(_beam_baseline)
+  set_source_files_properties(search_pool/beam.cc
+    PROPERTIES COMPILE_OPTIONS "${_beam_baseline}")
+endif()
+# The NEON beams have been measured only on Apple silicon Macs. Other ARM
+# targets, and builds without the BatchTopK NEON kernel, keep main's scalar
+# pool.
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND ZVEC_TOPK_COMPILE_NEON AND
+   ZVEC_BATCH_TOPK_HAVE_NEON)
+  get_source_file_property(_flags topk/batch_topk_neon.cc COMPILE_FLAGS)
+  if(NOT _flags)
+    set(_flags "")
+  endif()
+  set_source_files_properties(search_pool/beam_neon.cc
+    PROPERTIES COMPILE_FLAGS "${_flags}")
+  target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_NEON=1)
+endif()
+# x86 beams use AVX-512 only. CPUs without it, builds without the BatchTopK
+# AVX-512 kernel and universal macOS builds keep main's pools.
+if(ZVEC_TOPK_TARGET_X86 AND ZVEC_BATCH_TOPK_HAVE_AVX512)
+  get_source_file_property(_flags topk/batch_topk_avx512.cc COMPILE_FLAGS)
+  set_source_files_properties(search_pool/beam_avx512.cc
+    PROPERTIES COMPILE_FLAGS "${_flags}")
+  target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_AVX512=1)
+endif()
+
 set(ZVEC_TURBO_DEFS)
 if(ZVEC_ON_MUSL)
   list(APPEND ZVEC_TURBO_DEFS ZVEC_ON_MUSL)
@@ -332,7 +365,7 @@ cc_library(
     ${ZVEC_TURBO_LIBRARY_OPTIONS}
     SRCS ${ALL_SRCS}
     DEFS ${ZVEC_TURBO_DEFS}
-    LIBS zvec_ailego ${ZVEC_TURBO_RABITQ_LIBS}
+    LIBS zvec_ailego zvec_beam_config ${ZVEC_TURBO_RABITQ_LIBS}
     INCS ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/distance ${PROJECT_ROOT_DIR}/src/include
 )
 
@@ -340,7 +373,7 @@ cc_library(
 # rotator and scalar RaBitQ encoder. Keep third-party headers SYSTEM so
 # their warnings do not become errors under STRICT.
 set(TURBO_EIGEN_INC
-    ${PROJECT_ROOT_DIR}/thirdparty/RaBitQ-Library/RaBitQ-Library-0.7.0/include)
+    ${PROJECT_ROOT_DIR}/thirdparty/RaBitQ-Library/RaBitQ-Library-0.10.1/include)
 foreach(_turbo_tgt zvec_turbo zvec_turbo_objects zvec_turbo_export_objects)
   if(TARGET ${_turbo_tgt})
     target_include_directories(${_turbo_tgt} SYSTEM PRIVATE ${TURBO_EIGEN_INC})

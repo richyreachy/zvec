@@ -25,7 +25,7 @@ int PruneBlockAvx512(const void *block, size_t dim, size_t clusters, int bits,
   const float *g_error = g_add + clusters;
   const __m512 delta = _mm512_set1_ps(query.delta());
   const __m512 sum_vl = _mm512_set1_ps(query.sum_vl_lut());
-  const __m512 k1 = _mm512_set1_ps(query.k1xsumq());
+  const __m512 k1 = _mm512_set1_ps(query.g_k1xsumq());
   const __m512 threshold = _mm512_set1_ps(worst);
   // 0.7 exposes packed factor views instead of float pointers. SIMD loads
   // can still read the serialized bytes directly using its layout offsets.

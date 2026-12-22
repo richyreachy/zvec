@@ -183,6 +183,27 @@ TEST_F(IVFStreaming, QueryAndRejectCorruptDirectory) {
   EXPECT_NE(0, reader->open(path, {Storage::kMMAP, false, true}));
 }
 
+TEST_F(IVFStreaming, UnfilteredQueryReturnsTailKeyAcrossReopen) {
+  auto index = IndexFactory::CreateAndInitIndex(*params());
+  ASSERT_TRUE(index);
+  build(index.get());
+  // The document key differs from the posting's local ID.
+  constexpr uint32_t key = kBase + 9000;
+  ASSERT_EQ(0, index->add(row(kBase), key));
+  auto query = IVFQueryParamBuilder().with_topk(1).with_nprobe(4).build();
+  auto check_tail = [&] {
+    SearchResult result;
+    ASSERT_EQ(0, index->search(row(kBase), query, &result));
+    ASSERT_EQ(1U, result.doc_list_.size());
+    EXPECT_EQ(key, result.doc_list_.front().key());
+  };
+  check_tail();
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, index->open(path, {Storage::kBufferPool, false, true}));
+  check_tail();
+  ASSERT_EQ(0, index->close());
+}
+
 TEST_F(IVFStreaming, NonFiniteTailDoesNotChangePublishedCount) {
   auto index = IndexFactory::CreateAndInitIndex(*params());
   ASSERT_TRUE(index);

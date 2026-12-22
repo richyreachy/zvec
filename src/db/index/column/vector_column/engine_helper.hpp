@@ -31,67 +31,19 @@
 namespace zvec {
 // TODO: rename file extension
 class ProximaEngineHelper {
-  // Cosine Flat stores FP32 coordinates followed by a norm. Cosine training
-  // and graph distances are invariant to that norm, so expose only the
-  // coordinates without copying the dataset. Keep iteration and block access
-  // delegated to the source to preserve its stride, errors and pin lifetimes.
-  class CosineCoordinateProvider final : public core::IndexProvider {
-   public:
-    explicit CosineCoordinateProvider(core::IndexProvider::Pointer source)
-        : source_(std::move(source)) {}
-
-    size_t count() const override {
-      return source_->count();
-    }
-    size_t dimension() const override {
-      return source_->dimension();
-    }
-    core::IndexMeta::DataType data_type() const override {
-      return source_->data_type();
-    }
-    size_t element_size() const override {
-      return dimension() * sizeof(float);
-    }
-    bool multipass() const override {
-      return source_->multipass();
-    }
-    Iterator::Pointer create_iterator() override {
-      return source_->create_iterator();
-    }
-    const void *get_vector(uint64_t key) const override {
-      return source_->get_vector(key);
-    }
-    int get_vector(uint64_t key,
-                   core::IndexStorage::MemoryBlock &block) const override {
-      return source_->get_vector(key, block);
-    }
-    int get_vectors(
-        const uint64_t *keys, uint32_t count,
-        std::vector<core::IndexStorage::MemoryBlock> &blocks) const override {
-      return source_->get_vectors(keys, count, blocks);
-    }
-    const std::string &owner_class() const override {
-      return source_->owner_class();
-    }
-
-   private:
-    core::IndexProvider::Pointer source_;
-  };
-
  public:
   static Result<vector_column_params::VectorDataBuffer>
   move_from_engine_vector_buffer(
-      const core_interface::VectorDataBuffer &&vector_data_buffer,
-      bool is_sparse) {
+      core_interface::VectorDataBuffer &&vector_data_buffer, bool is_sparse) {
     if (is_sparse) {
-      auto sparse_vector_buffer = std::get<core_interface::SparseVectorBuffer>(
+      auto &sparse_vector_buffer = std::get<core_interface::SparseVectorBuffer>(
           vector_data_buffer.vector_buffer);
       return vector_column_params::VectorDataBuffer{
           vector_column_params::SparseVectorBuffer{
               std::move(sparse_vector_buffer.indices),
               std::move(sparse_vector_buffer.values)}};
     }
-    auto dense_vector_buffer = std::get<core_interface::DenseVectorBuffer>(
+    auto &dense_vector_buffer = std::get<core_interface::DenseVectorBuffer>(
         vector_data_buffer.vector_buffer);
     return vector_column_params::VectorDataBuffer{
         vector_column_params::DenseVectorBuffer{
@@ -598,14 +550,15 @@ class ProximaEngineHelper {
         quantize_type.has_value()) {
       auto quantizer =
           core_interface::QuantizerParam::Create(quantize_type.value());
-      if (auto rabitq =
-              std::dynamic_pointer_cast<core_interface::RabitqQuantizerParam>(
-                  quantizer)) {
-        const auto &settings = db_index_params->quantizer_param();
-        rabitq->total_bits = settings.total_bits();
-        rabitq->num_clusters = settings.num_clusters();
-        rabitq->sample_count = settings.sample_count();
-        rabitq->niters = settings.n_iters();
+      if (field_schema.index_params()->type() == IndexType::IVF &&
+          quantize_type.value() == core_interface::QuantizerType::kRabitq) {
+        auto rq = std::static_pointer_cast<core_interface::RabitqQuantizerParam>(
+            quantizer);
+        const auto &params = db_index_params->quantizer_param();
+        rq->total_bits = params.total_bits();
+        rq->num_clusters = params.num_clusters();
+        rq->sample_count = params.sample_count();
+        rq->niters = params.n_iters();
       } else if (quantize_type.value() == core_interface::QuantizerType::kPQ) {
         auto pq = std::static_pointer_cast<core_interface::PqQuantizerParam>(
             quantizer);
@@ -680,26 +633,6 @@ class ProximaEngineHelper {
             db_index_params->ef_construction());
         index_param_builder->with_use_contiguous_memory(
             db_index_params->use_contiguous_memory());
-        if (db_index_params->raw_vector_provider()) {
-          auto provider = db_index_params->raw_vector_provider();
-          if (db_index_params->quantize_type() == QuantizeType::RABITQ &&
-              db_index_params->metric_type() == MetricType::COSINE &&
-              provider->data_type() == core::IndexMeta::DT_FP32 &&
-              provider->dimension() == field_schema.dimension() &&
-              provider->element_size() ==
-                  (provider->dimension() + 1) * sizeof(float)) {
-            provider = std::make_shared<CosineCoordinateProvider>(provider);
-          }
-          core::IndexMeta meta(core::IndexMeta::DT_FP32,
-                               field_schema.dimension());
-          meta.set_metric(
-              core_interface::Index::get_metric_name(
-                  convert_to_engine_metric_type(db_index_params->metric_type())
-                      .value(),
-                  false),
-              0, ailego::Params{});
-          index_param_builder->with_provider(std::move(provider), meta);
-        }
 
         return index_param_builder->build();
       }

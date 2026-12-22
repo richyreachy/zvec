@@ -88,14 +88,12 @@ int RabitqQuantizer::init(const IndexMeta &meta, const ailego::Params &params) {
   if (!rotator_) return kErrRuntime;
   rescale_ =
       bits_ > 1
-          ? rabitqlib::quant::rabitq_impl::ex_bits::get_const_scaling_factors(
+          ? rabitqlib::quant::rabitq_impl::ex_bits::const_scaling_factor(
                 padded_dim_, bits_ - 1)
           : -1;
-  // The query is always 4-bit quantized (3 extra bits). get_const_scaling_
-  // factors() costs ~10ms (random matrix + heap sweeps), so it must never run
-  // per query; it is deterministic and cheap to recompute here.
+  // Compute the 4-bit query scale once, outside the query path.
   query_rescale_ =
-      rabitqlib::quant::rabitq_impl::ex_bits::get_const_scaling_factors(
+      rabitqlib::quant::rabitq_impl::ex_bits::const_scaling_factor(
           padded_dim_, 3);
   if (bits_ > 1)
     ex_ipfunc_ =
@@ -636,7 +634,7 @@ class RabitqBlockScanner final : public BlockScanner {
     // and flag on each of the 32 lanes.
     const float delta = query_.delta();
     const float sum_vl_lut = query_.sum_vl_lut();
-    const float k1xsumq = query_.k1xsumq();
+    const float k1xsumq = query_.g_k1xsumq();
     const float ip_sub = ip_ ? 1.0f : 0.0f;
     const bool one_bit = bits_ == 1;
     for (size_t i = 0; i < count; ++i) {
@@ -729,7 +727,7 @@ class RabitqBlockScanner final : public BlockScanner {
 
  private:
   float finish_one_bit_score(float dot, float add, float scale) const {
-    return std::fma(scale, dot + query_.k1xsumq(), add) - (ip_ ? 1.f : 0.f);
+    return std::fma(scale, dot + query_.g_k1xsumq(), add) - (ip_ ? 1.f : 0.f);
   }
 
   void accumulate(const uint8_t *codes, int32_t *sums) const {

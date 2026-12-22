@@ -128,7 +128,7 @@ class ZVEC_API InvertIndexParams : public IndexParams {
  * Quantizer parameters for vector indexes.
  * enable_rotate enables random rotation for INT4/INT8 or learned OPQ for PQ.
  * PQ fields take effect only when quantize_type is PQ.
- * Also configures Turbo RaBitQ training for standard HNSW, IVF, and DiskANN.
+ * Also configures RaBitQ training for IVF postings.
  */
 class ZVEC_API QuantizerParam {
  public:
@@ -248,7 +248,7 @@ class ZVEC_API QuantizerParam {
   bool fast_scan_{core_interface::kDefaultPqFastScan};
   uint32_t opq_iter_{core_interface::kDefaultOpqNumIterations};
   uint32_t opq_pq_iter_{core_interface::kDefaultOpqPqNumIterations};
-  // Canonical RaBitQ settings for standard HNSW/IVF/DiskANN indexes.
+  // RaBitQ settings for IVF postings.
   // IVF partition training is configured separately by n_list/n_iters.
   int total_bits_{7};
   int num_clusters_{16};
@@ -348,7 +348,10 @@ class ZVEC_API HnswIndexParams : public VectorIndexParams {
 
  public:
   Ptr clone() const override {
-    return std::make_shared<HnswIndexParams>(*this);
+    return std::make_shared<HnswIndexParams>(
+        metric_type_, m_, ef_construction_, quantize_type_,
+        use_contiguous_memory_, quantizer_param_, use_flat_contiguous_memory_,
+        flat_data_type_);
   }
 
   std::string to_string() const override {
@@ -421,16 +424,7 @@ class ZVEC_API HnswIndexParams : public VectorIndexParams {
     return flat_data_type_;
   }
 
-  // Build-only provider: shared while training/building, never persisted.
-  const core::IndexProvider::Pointer &raw_vector_provider() const {
-    return raw_vector_provider_;
-  }
-  void set_raw_vector_provider(core::IndexProvider::Pointer provider) {
-    raw_vector_provider_ = std::move(provider);
-  }
-
  protected:
-  core::IndexProvider::Pointer raw_vector_provider_;
   int m_;
   int ef_construction_;
   // When enabled, HNSW streamer allocates a single contiguous memory arena
@@ -1051,7 +1045,7 @@ class ZVEC_API VamanaIndexParams : public VectorIndexParams {
 /*
  * FTS (Full-Text Search) index params
  * Supported tokenizers: "standard", "ngram", "jieba", "whitespace".
- * Supported filters: "lowercase", "ascii_folding", "stemmer".
+ * Supported filters: "code", "lowercase", "ascii_folding", "stemmer".
  *
  * extra_params must be either empty or a JSON object string. Supported keys are
  * grouped by tokenizer/filter:
@@ -1075,6 +1069,8 @@ class ZVEC_API VamanaIndexParams : public VectorIndexParams {
  *     whitespace:
  *       - no extra_params.
  *   Filters:
+ *     code:
+ *       - no extra_params.
  *     lowercase:
  *       - no extra_params.
  *     ascii_folding:

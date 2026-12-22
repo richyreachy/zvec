@@ -17,6 +17,7 @@
 #include <string_view>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_framework.h>
 #include "ivf_chunks.h"
 #include "ivf_distance_calculator.h"
@@ -49,6 +50,14 @@ class IVFEntity {
 
   //! Prepare the posting distance once per query, after centroid selection.
   int bind_query(const void *query, const IndexQueryMeta &qmeta);
+
+  //! Drop the query LUT or packed encoding before the context goes idle.
+  void reset_query() {
+    block_scanner_.reset();
+    query_distance_ = {};
+    packed_query_ = {};
+    query_encoding_ = {};
+  }
 
   const turbo::DistanceImpl &query_distance() const {
     return query_distance_;
@@ -143,11 +152,16 @@ class IVFEntity {
   //! Retrieve the primary keys by local id in heap
   int retrieve_keys(IndexDocumentHeap *heap) const {
     for (auto &it : heap->mutable_container()) {
-      uint64_t key = this->get_key(it.index());
-      if (key == kInvalidKey) {
+      // The sealed key array covers only the base. Appended postings carry
+      // their own key, already supplied by scan_chunks().
+      if (chunks_ && it.index() >= header_.total_vector_count) continue;
+      IndexStorage::MemoryBlock data;
+      const auto *key = get_keys(it.index(), 1, data);
+      if (!key) return keys_->read_error();
+      if (*key == kInvalidKey) {
         return IndexError_ReadData;
       }
-      it.set_key(key);
+      it.set_key(*key);
     }
 
     return 0;
@@ -189,6 +203,11 @@ class IVFEntity {
   //! Retrieve IndexMeta of the inverted index
   const IndexMeta &meta() const {
     return meta_;
+  }
+
+  //! True when the backing storage uses the shared BufferPool.
+  bool uses_buffer_pool() const noexcept {
+    return container_ && container_->vec_buffer_pool() != nullptr;
   }
 
   //! Retrieve a block of vectors
@@ -490,7 +509,7 @@ class IVFEntity {
   // kernels; it must not change query transformation or provider decoding.
   turbo::Quantizer::Pointer distance_quantizer_{};
   // Each context owns its entity clone and therefore its query buffer/LUT.
-  std::string query_encoding_{};
+  ailego::BudgetedStringBuffer query_encoding_;
   turbo::DistanceImpl query_distance_{};
   std::unique_ptr<turbo::BlockScanner> block_scanner_{};
   IndexStorage::Segment::Pointer scan_blocks_{};

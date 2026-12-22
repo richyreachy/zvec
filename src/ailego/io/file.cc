@@ -86,6 +86,19 @@ void FinishMappedPages(size_t bytes, bool materialized) {
 
 }  // namespace
 
+bool File::close_checked() {
+  if (!is_valid()) return true;
+  const auto handle = native_handle_;
+  native_handle_ = InvalidHandle;
+#if defined(_WIN32) || defined(_WIN64)
+  return ::CloseHandle(handle) != 0;
+#else
+  // A failed close can already have released the descriptor. Retrying could
+  // close an unrelated file opened by another thread.
+  return ::close(handle) == 0;
+#endif
+}
+
 size_t File::MemoryMapFootprint(size_t offset, size_t len) {
   return MappedPageBytes(len, offset % FileMappingOffsetAlignment());
 }
@@ -267,6 +280,49 @@ bool File::create_exclusive(const char *path) {
   int fd = OpenSafely(path, O_RDWR | O_CREAT | O_EXCL);
   ailego_false_if_lt_zero(fd);
   read_only_ = false;
+  native_handle_ = fd;
+  return true;
+}
+
+bool File::create_exclusive_at(int dir_fd, const char *path) {
+  ailego_false_if_false(native_handle_ == File::InvalidHandle && dir_fd >= 0 &&
+                        path);
+  int fd = ::openat(dir_fd, path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+                    S_IRUSR | S_IWUSR);
+  ailego_false_if_lt_zero(fd);
+  // Restore 0600 on the exclusive handle so reopening the private file with
+  // O_RDWR succeeds even under restrictive process umasks (e.g. umask 0200).
+  if (::fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
+    const int err = errno;
+    ::close(fd);
+    ::unlinkat(dir_fd, path, 0);
+    errno = err;
+    return false;
+  }
+  read_only_ = false;
+  native_handle_ = fd;
+  return true;
+}
+
+bool File::open_at(int dir_fd, const char *path, bool rdonly, bool direct) {
+  ailego_false_if_false(native_handle_ == File::InvalidHandle && dir_fd >= 0 &&
+                        path);
+  int flags = (rdonly ? O_RDONLY : O_RDWR) | O_CLOEXEC;
+#ifdef O_DIRECT
+  if (direct) {
+    flags |= O_DIRECT;
+  }
+#else
+  (void)direct;
+#endif
+  int fd = ::openat(dir_fd, path, flags, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+  ailego_false_if_lt_zero(fd);
+#ifdef F_NOCACHE
+  if (direct) {
+    ailego_false_if_ne_zero(fcntl(fd, F_NOCACHE, 1));
+  }
+#endif
+  read_only_ = rdonly;
   native_handle_ = fd;
   return true;
 }

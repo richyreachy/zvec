@@ -112,8 +112,19 @@ class ZVEC_AILEGO_API File {
   //! Open a local file
   bool open(const char *path, bool rdonly, bool direct);
 
+#if !defined(_WIN32)
+  //! Create an empty file relative to an open directory descriptor.
+  bool create_exclusive_at(int dir_fd, const char *path);
+
+  //! Open a local file relative to an open directory descriptor.
+  bool open_at(int dir_fd, const char *path, bool rdonly, bool direct);
+#endif
+
   //! Close the local file
   void close();
+
+  //! Consume the handle and report deferred errors from the final close.
+  bool close_checked();
 
   //! Reset the file
   void reset();

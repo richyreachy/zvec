@@ -14,6 +14,7 @@
 
 #include "db/index/segment/segment_helper.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -694,6 +695,12 @@ TEST_F(SegmentHelperTest, StreamingIvfReusesOnlyCompatibleUnfilteredBase) {
                     dim * sizeof(float)));
     EXPECT_TRUE(merged.close().ok());
   };
+  std::atomic<bool> cancelled{true};
+  const auto cancelled_path = col_path + "/cancelled";
+  auto cancelled_status = SegmentHelper::MergeWithOptionalReuse(
+      cancelled_path, field, {base, tail}, nullptr, 2, nullptr, &cancelled);
+  EXPECT_EQ(StatusCode::CANCELLED, cancelled_status.code());
+  EXPECT_FALSE(std::filesystem::exists(cancelled_path));
   check("append", field, nullptr, 16);
   check("purge", field,
         EasyIndexFilter::Create([](uint64_t id) { return id == 0; }), 0);

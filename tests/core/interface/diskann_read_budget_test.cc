@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <random>
 #include <string>
@@ -28,6 +29,7 @@
 #include "../../../src/core/algorithm/diskann/diskann_entity.h"
 #include "../../../src/core/algorithm/diskann/diskann_file_reader.h"
 #include "../../../src/core/algorithm/diskann/diskann_searcher_entity.h"
+#include "../../../src/core/algorithm/diskann/diskann_util.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
 namespace {
@@ -53,10 +55,23 @@ void operator delete(void *memory, size_t,
 }
 
 namespace zvec::ailego {
+struct ProcessRssBudgetTestPeer {
+  static size_t resident_credit(ProcessRssBudget &budget) {
+    std::lock_guard<std::mutex> lock(budget.mutex_);
+    return budget.estimate_.credit_;
+  }
+};
+
 struct QueueResidentSampleTestPeer {
-  static bool configure_fixed_rss(MemoryLimitPool &pool, size_t limit) {
+  static bool configure_fixed_rss(
+      MemoryLimitPool &pool, size_t limit,
+      ProcessRssBudget::ResidentReader resident_reader = nullptr) {
     return pool.process_rss_.configure(
-        limit, +[]() -> size_t { return 32UL << 20; });
+        limit, +[]() -> size_t { return 32UL << 20; }, nullptr, 0,
+        resident_reader);
+  }
+  static size_t resident_credit(MemoryLimitPool &pool) {
+    return ProcessRssBudgetTestPeer::resident_credit(pool.process_rss_);
   }
   static bool configure_headroom(MemoryLimitPool &pool, size_t headroom) {
     constexpr size_t kMeasurementLimit = 128UL << 20;
@@ -266,6 +281,46 @@ TEST_P(DiskAnnReadBudgetTest, NewStorageReinitializesQuantizedBuilder) {
               std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
     ASSERT_EQ(0, index->close());
   }
+}
+
+TEST_P(DiskAnnReadBudgetTest, PqModelAdmissionUsesProcessHeadroom) {
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params params;
+  params.set("num_chunk", 8U);
+  auto source = core::IndexFactory::CreateQuantizer("PqInt8Quantizer");
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->init(meta, params));
+  std::string blob;
+  ASSERT_EQ(0, source->serialize(&blob));
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  using Budget = ailego::QueueResidentSampleTestPeer;
+  const bool running = Budget::pause_background(pool);
+  auto restore = ailego::ScopeGuard::Make([&] {
+    EXPECT_TRUE(pool.configure_process_rss_limit(0));
+    if (running) Budget::resume_background(pool);
+  });
+  ASSERT_TRUE(Budget::configure_headroom(pool, 4096));
+  const bool buffered = GetParam() == StorageType::kBufferPool;
+  turbo::Quantizer::Pointer pq;
+  auto load = [&] {
+    return core::DiskAnnUtil::load_quantizer(blob, meta, 8, false, buffered,
+                                             &pq);
+  };
+  if (buffered) {
+    EXPECT_EQ(core::IndexError_NoMemory, load());
+    EXPECT_FALSE(pq);
+    ASSERT_TRUE(Budget::configure_headroom(pool, 1UL << 20));
+  }
+  const size_t before = Budget::available(pool);
+  ASSERT_EQ(0, load());
+  ASSERT_TRUE(pq);
+  EXPECT_EQ(buffered ? ailego::AllocationBudget::kProcess
+                     : ailego::AllocationBudget::kHeap,
+            pq->memory_policy());
+  if (buffered) EXPECT_LT(Budget::available(pool), before);
+  EXPECT_EQ(0u, pool.external_used());
 }
 
 TEST_P(DiskAnnReadBudgetTest, SearchAndFetchWith4095ByteCache) {
@@ -631,6 +686,51 @@ int WithStartupFault(std::string_view format_prefix,
 constexpr std::string_view kMedoidReadLog =
     "Loading centroid data from medoid vector data";
 
+TEST_P(DiskAnnReadBudgetTest, OverwriteRetiresUnsampledBuildInputMetadata) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  auto index = IndexFactory::CreateAndInitIndex(*parameters(false));
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open((directory_ / "collecting.index").string(),
+                           {GetParam(), true}));
+  auto close_index =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, index->close()); });
+  std::array<float, kDimension> row{};
+  const VectorData data{DenseVector{row.data()}};
+  ASSERT_EQ(0, index->add(data, 0));
+  ASSERT_EQ(0, index->add(data, 0));
+  ASSERT_EQ(0, index->flush());
+
+  using Budget = ailego::QueueResidentSampleTestPeer;
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const bool was_running = Budget::pause_background(pool);
+  auto restore = ailego::ScopeGuard::Make([&] {
+    EXPECT_TRUE(pool.configure_process_rss_limit(0));
+    if (was_running) Budget::resume_background(pool);
+  });
+  static constexpr size_t kCredit = 1024;
+  ASSERT_TRUE(Budget::configure_fixed_rss(
+      pool, 96UL << 20, +[]() -> ailego::ProcessRssBudget::ResidentSample {
+        return {32UL << 20, kCredit};
+      }));
+  ASSERT_EQ(kCredit, Budget::resident_credit(pool));
+
+  // Fail after prepare() allocates the ordinal vector. Overwriting the
+  // existing key reuses the warm pages and releases the unsampled vector.
+  bool failed = false;
+  EXPECT_EQ(core::IndexError_NoMemory,
+            WithStartupFault(
+                "Begin DiskAnnBuilder::train",
+                [&] {
+                  failed = true;
+                  throw std::bad_alloc();
+                },
+                [&] { return index->train(); }));
+  ASSERT_TRUE(failed);
+  ASSERT_EQ(kCredit, Budget::resident_credit(pool));
+  ASSERT_EQ(0, index->add(data, 0));
+  EXPECT_EQ(kCredit, Budget::resident_credit(pool));
+}
+
 TEST_P(DiskAnnReadBudgetTest, MedoidReadPreservesNoMemoryAndCanRetry) {
   if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
   const auto path = (directory_ / "startup.index").string();
@@ -750,8 +850,11 @@ TEST_P(DiskAnnReadBudgetTest, InternalIdsPreserveNoMemoryFromAutoTrain) {
 
   const auto param = parameters(false);
   auto &rss = ailego::MemoryLimitPool::get_instance();
-  ASSERT_TRUE(rss.configure_process_rss_limit(kHighRss));
   for (bool refine : {false, true}) {
+    // The RSS fault targets the medoid read during auto-training. Stage the
+    // inputs with RSS accounting disabled, since a writeback worker would
+    // retain its native stack allowance for the lifetime of this process.
+    ASSERT_TRUE(rss.configure_process_rss_limit(0));
     SCOPED_TRACE(refine);
     auto index = IndexFactory::CreateAndInitIndex(*param);
     ASSERT_NE(nullptr, index);
@@ -792,6 +895,7 @@ TEST_P(DiskAnnReadBudgetTest, InternalIdsPreserveNoMemoryFromAutoTrain) {
     EXPECT_LT(id, kDocs);
     EXPECT_TRUE(std::isfinite(score));
     ASSERT_EQ(0, index->close());
+    ASSERT_TRUE(rss.configure_process_rss_limit(0));
   }
   ASSERT_EQ(0, fine->close());
 }

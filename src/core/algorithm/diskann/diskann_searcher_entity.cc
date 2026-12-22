@@ -17,7 +17,6 @@
 #include <limits>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
-#include "diskann_quantizer.h"
 #include "diskann_util.h"
 
 namespace zvec {
@@ -56,6 +55,7 @@ void DiskAnnSearcherEntity::clear() {
   meta_header_ = {};
   pq_meta_ = {};
   legacy_pq_layout_ = false;
+  uses_buffer_pool_ = false;
 }
 
 void DiskAnnSearcherEntity::release_storage() {
@@ -81,6 +81,7 @@ const DiskAnnEntity::Pointer DiskAnnSearcherEntity::clone() const {
   entity->pq_meta_ = pq_meta_;
   entity->meta_ = meta_;
   entity->legacy_pq_layout_ = legacy_pq_layout_;
+  entity->uses_buffer_pool_ = uses_buffer_pool_;
   entity->pq_codes_ = pq_codes_;
   if (!pq_codes_.data()) entity->pq_data_segment_ = pq_data_segment_;
   entity->key_buffer_ = key_buffer_;
@@ -102,6 +103,7 @@ int DiskAnnSearcherEntity::load(const IndexMeta &meta,
   meta_ = meta;
 
   storage_ = storage;
+  uses_buffer_pool_ = storage_ && storage_->vec_buffer_pool() != nullptr;
 
   int ret;
   ret = load_header_segment();
@@ -178,13 +180,14 @@ int DiskAnnSearcherEntity::load_pq_segment() {
   offset += read_size;
 
   int ret =
-      DiskAnnQuantizer::normalize_pq_meta(meta_, &pq_meta_, &legacy_pq_layout_);
+      DiskAnnUtil::normalize_pq_meta(meta_, &pq_meta_, &legacy_pq_layout_);
   if (ret != 0) {
     return ret;
   }
 
   if (pq_meta_.chunk_num == 0 || meta_header_.doc_cnt == 0 ||
-      pq_meta_.quantizer_meta_buffer_size == 0) {
+      pq_meta_.quantizer_meta_buffer_size == 0 ||
+      pq_meta_.chunk_num > meta_.dimension()) {
     LOG_ERROR("Invalid empty DiskAnn PQ metadata");
     return IndexError_InvalidFormat;
   }

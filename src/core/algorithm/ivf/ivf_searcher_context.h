@@ -220,6 +220,17 @@ class IVFSearcherContext : public IndexSearcher::Context {
     return fetch_vector_;
   }
 
+  void reset() override {
+    const auto &quantizer = entity_->quantizer();
+    if (!quantizer ||
+        quantizer->memory_policy() != ailego::AllocationBudget::kWorkspace)
+      return;
+    entity_->reset_query();
+    reset_filter();
+    reset_group_by();
+    for (auto &result : results_) result.clear();
+  }
+
   //! Reset all the query results
   void reset_results(size_t qnum) {
     results_.resize(qnum);
@@ -265,7 +276,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
     return stats_vec_[idx];
   }
 
-  void topk_to_result(uint32_t idx) {
+  int topk_to_result(uint32_t idx) {
     if (group_count_ && group_topk_ && group_by().is_valid()) {
       auto &groups = group_results_[idx];
       for (auto &entry : group_heaps_) {
@@ -283,20 +294,17 @@ class IVFSearcherContext : public IndexSearcher::Context {
         return a.group_id() < b.group_id();
       });
       if (groups.size() > group_count_) groups.resize(group_count_);
-      return;
+      return 0;
     }
-    topk_to_result(idx, result_heap_);
+    return topk_to_result(idx, result_heap_);
   }
 
-  void topk_to_result(uint32_t idx, IndexDocumentHeap &heap) {
-    if (ailego_unlikely(heap.size() == 0)) {
-      return;
-    }
-
+  int topk_to_result(uint32_t idx, IndexDocumentHeap &heap) {
     ailego_assert_with(idx < results_.size(), "invalid idx");
+    results_[idx].clear();
+    if (ailego_unlikely(heap.size() == 0)) return 0;
     int size = std::min(topk_, static_cast<uint32_t>(heap.size()));
     heap.sort();
-    results_[idx].clear();
     for (int i = 0; i < size; ++i) {
       auto score = heap[i].score();
       if (score > this->threshold()) {
@@ -306,12 +314,17 @@ class IVFSearcherContext : public IndexSearcher::Context {
       key_t key = heap[i].key();
       if (fetch_vector_) {
         IndexStorage::MemoryBlock block;
-        entity_->get_vector_by_key(key, block);
-        results_[idx].emplace_back(key, score, key, block);
+        const int ret = entity_->get_vector_by_key(key, block);
+        if (ret != 0) {
+          for (auto &result : results_) result.clear();
+          return ret;
+        }
+        results_[idx].emplace_back(key, score, key, std::move(block));
       } else {
         results_[idx].emplace_back(key, score);
       }
     }
+    return 0;
   }
 
  private:

@@ -82,15 +82,6 @@ Status VectorIndexParams::validate() const {
   if (auto s = quantizer_param_.validate(); !s.ok()) {
     return s;
   }
-  if (quantize_type_ == QuantizeType::RABITQ &&
-      (type_ == IndexType::IVF || type_ == IndexType::HNSW ||
-       type_ == IndexType::DISKANN) &&
-      !core_interface::IsValidRabitqClusterCount(
-          quantizer_param_.num_clusters())) {
-    return Status::InvalidArgument(
-        "RABITQ num_clusters must be in [1, 65536]; got ",
-        quantizer_param_.num_clusters());
-  }
   const auto storage_type = flat_data_type();
   if (storage_type != DataType::UNDEFINED &&
       storage_type != DataType::VECTOR_FP32 &&
@@ -143,17 +134,6 @@ Status VectorIndexParams::validate() const {
           MetricTypeCodeBook::AsString(metric_type_));
     }
   }
-  if (quantize_type_ == QuantizeType::RABITQ &&
-      (type_ == IndexType::HNSW || type_ == IndexType::DISKANN)) {
-    // Only dedicated RaBitQ indexes normalize zero to the default bit width.
-    if (quantizer_param_.total_bits() < 1 ||
-        quantizer_param_.total_bits() > 9) {
-      return Status::InvalidArgument(
-          "RABITQ total_bits must be in [1, 9]; got ",
-          quantizer_param_.total_bits());
-    }
-    return validate_rabitq_params(metric_type_, quantizer_param_.total_bits());
-  }
   return Status::OK();
 }
 
@@ -192,16 +172,20 @@ Status IVFIndexParams::validate() const {
     return s;
   }
   if (quantize_type_ == QuantizeType::RABITQ) {
-    if (n_list_ <= 0 || n_iters_ <= 0 || quantizer_param_.total_bits() < 1 ||
-        quantizer_param_.total_bits() > 9 ||
-        quantizer_param_.sample_count() < 0 || use_soar_ ||
-        quantizer_param_.enable_rotate()) {
+    if (!streaming_) {
       return Status::InvalidArgument(
-          "Invalid IVF RABITQ parameters: n_list/n_iters must be positive, "
-          "total_bits in [1, 9], sample_count >= 0; SOAR and "
-          "enable_rotate are unsupported");
+          "Non-streaming IVF does not support RABITQ quantization; use the "
+          "dedicated IVF_RABITQ index instead");
     }
-    return validate_rabitq_params(metric_type_, quantizer_param_.total_bits());
+    const auto &q = quantizer_param_;
+    if (n_list_ <= 0 || n_iters_ <= 0 || q.total_bits() < 1 ||
+        q.total_bits() > 9 || q.sample_count() < 0 || q.n_iters() <= 0 ||
+        !core_interface::IsValidRabitqClusterCount(q.num_clusters())) {
+      return Status::InvalidArgument(
+          "Streaming IVF requires positive list and iteration counts, "
+          "1-9 bits, 1-65536 clusters and a nonnegative sample count");
+    }
+    return validate_rabitq_params(metric_type_, q.total_bits());
   }
   return Status::OK();
 }
@@ -303,8 +287,12 @@ FtsIndexParams::FtsIndexParams(FtsIndexParams &&other) noexcept
 
 FtsIndexParams::~FtsIndexParams() {
   if (state_ && state_->pipeline && state_->pipeline->valid()) {
-    auto internal = to_internal(*this);
-    fts::TokenizerPipelineManager::Instance().release(internal);
+    try {
+      auto internal = to_internal(*this);
+      fts::TokenizerPipelineManager::Instance().release(internal);
+    } catch (...) {
+      // Destructors must never throw on OOM while releasing cached pipelines.
+    }
   }
 }
 

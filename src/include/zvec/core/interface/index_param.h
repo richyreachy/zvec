@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -52,6 +53,9 @@ struct StorageOptions {
 struct MergeOptions {
   uint32_t write_concurrency = 1;
   ailego::ThreadPool *pool = nullptr;
+  // For unpublished destinations. On cancellation, discard the partial index.
+  // The flag must outlive the synchronous merge and its workers.
+  std::atomic<bool> *stop_flag = nullptr;
 };
 
 using IndexMeta = core::IndexMeta;
@@ -187,7 +191,7 @@ struct PqQuantizerParam : public QuantizerParam {
       const ailego::JsonObject &json_obj) override;
 };
 
-//! RaBitQ parameters for the standard HNSW and IVF indexes. Rotation is
+//! RaBitQ parameters for IVF postings. Rotation is
 //! intrinsic to RaBitQ; enable_rotate does not request a separate preprocessing
 //! stage.
 struct RabitqQuantizerParam : public QuantizerParam {
