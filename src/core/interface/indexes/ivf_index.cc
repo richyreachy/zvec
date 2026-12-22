@@ -19,9 +19,12 @@
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/ivf/ivf_builder.h"
+#include "algorithm/ivf/ivf_index_format.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_params.h"
+#include "utility/index_stream_format.h"
 #include "utility/utility_params.h"
 #include "holder_builder.h"
 #if RABITQ_SUPPORTED
@@ -70,9 +73,11 @@ int CreateStreamingBase(const std::string &source, const std::string &path) {
   }
   std::vector<uint32_t> counts(header.inverted_list_count, 0);
   const auto bytes = counts.size() * sizeof(uint32_t);
-  ret = output->append(core::IVFChunks::kDirectory, bytes);
+  ret = core::IndexStreamFormat::write(*output);
   if (ret != 0) return ret;
-  auto dir = output->get(core::IVFChunks::kDirectory);
+  ret = output->append(core::IVFChunks::kPublished, bytes);
+  if (ret != 0) return ret;
+  auto dir = output->get(core::IVFChunks::kPublished);
   if (!dir || dir->write(0, counts.data(), bytes) != bytes)
     return core::IndexError_WriteData;
   dir.reset();
@@ -274,8 +279,8 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
 #endif
   ret = streamer->init(persisted, params);
   if (ret != 0) return ret;
-  if (param_.streaming &&
-      (!storage->has(core::IVFChunks::kDirectory) ||
+  if (param_.streaming && !is_read_only_ &&
+      (!storage->has(core::IVFChunks::kPublished) ||
        persisted.quantizer_name() != proxima_index_meta_.quantizer_name()))
     return core::IndexError_Mismatch;
   ret = streamer->open(storage, is_read_only_ || !param_.streaming);
@@ -679,6 +684,26 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
     return ret;
   }
   build_stage_ = BuildStage::kCollecting;
+  // Plain FP32/L2 centroids have no fitted input transform. Other layouts
+  // (including MIPS) must fit their converter and centroids together.
+  auto *base = dynamic_cast<IVFIndex *>(indexes.front().get());
+  if (param_.streaming && base && base != this && base->is_open_ &&
+      base->is_trained_ && !base->has_streaming_format() &&
+      !filter.is_valid() && param_.metric_type == MetricType::kL2sq &&
+      !param_.l1_index && !param_.l2_index && !base->param_.use_soar &&
+      !base->param_.l1_index && !base->param_.l2_index &&
+      param_.metric_type == base->param_.metric_type &&
+      param_.dimension == base->param_.dimension &&
+      param_.data_type == base->param_.data_type &&
+      param_.niters == base->param_.niters) {
+    auto *source = dynamic_cast<core::IVFStreamer *>(base->streamer_.get());
+    if (source && source->list_count() == static_cast<size_t>(param_.nlist)) {
+      auto segment = base->storage_->get(core::IVF_CENTROID_SEG_ID, 0);
+      if (!segment) return core::IndexError_InvalidFormat;
+      std::static_pointer_cast<core::IVFBuilder>(builder_)->set_centroid_source(
+          std::move(segment));
+    }
+  }
   int pre_ret = Index::merge(indexes, filter, options);
   if (pre_ret != 0) {
     return pre_ret;

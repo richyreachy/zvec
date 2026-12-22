@@ -166,6 +166,9 @@ class ZVEC_CORE_API Index {
 
   uint32_t get_doc_count() const;
 
+  //! True only for a successfully opened, versioned chunk layout.
+  bool has_streaming_format() const;
+
   core::IndexStreamer::Pointer index_searcher();
 
   core::IndexProvider::Pointer create_index_provider() const;

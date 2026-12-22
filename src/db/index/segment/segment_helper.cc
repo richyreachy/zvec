@@ -795,7 +795,8 @@ bool CanReuseFirstIndexer(const VectorColumnIndexer::Ptr &base,
   if (output_field.index_type() == IndexType::IVF) {
     const auto &params =
         static_cast<const IVFIndexParams &>(*output_field.index_params());
-    return params.streaming() && base->field_schema() == output_field;
+    return params.streaming() && base->has_streaming_format() &&
+           base->field_schema() == output_field;
   }
   if (output_field.index_type() != IndexType::HNSW &&
       output_field.index_type() != IndexType::FLAT) {

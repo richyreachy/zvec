@@ -69,6 +69,12 @@ class IVFBuilder : public IndexBuilder {
     return stats_;
   }
 
+  // Seed only the assignment step. All postings are rebuilt from the
+  // merge inputs, and the source file stays read-only.
+  void set_centroid_source(IndexStorage::Segment::Pointer segment) {
+    centroid_source_ = std::move(segment);
+  }
+
   IVFCentroidIndex::Pointer centroid_index() const {
     return centroid_index_;
   }
@@ -322,6 +328,7 @@ class IVFBuilder : public IndexBuilder {
 
   std::vector<std::vector<uint32_t>> labels_{};
   std::mutex mutex_{};
+  IndexStorage::Segment::Pointer centroid_source_{};
   IVFCentroidIndex::Pointer centroid_index_{};
   IVFCentroidIndex::Pointer searcher_centroid_index_{};
   RandomAccessIndexHolder::Pointer holder_{};

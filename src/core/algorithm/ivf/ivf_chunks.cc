@@ -26,16 +26,16 @@ std::string ChunkName(size_t list, size_t ordinal) {
 
 int IVFChunks::load(const IndexStorage::Pointer &storage, size_t lists) {
   storage_ = storage;
-  directory_ = storage->get(kDirectory);
-  if (!directory_ || directory_->data_size() != lists * sizeof(uint32_t) ||
+  publication_ = storage->get(kPublished);
+  if (!publication_ || publication_->data_size() != lists * sizeof(uint32_t) ||
       stride_ <= sizeof(uint64_t) || stride_ > SIZE_MAX / kCapacity) {
     return IndexError_InvalidFormat;
   }
   lists_.resize(lists);
   for (size_t list = 0; list < lists; ++list) {
     uint32_t remaining;
-    if (directory_->fetch(list * sizeof(remaining), &remaining,
-                          sizeof(remaining)) != sizeof(remaining) ||
+    if (publication_->fetch(list * sizeof(remaining), &remaining,
+                            sizeof(remaining)) != sizeof(remaining) ||
         remaining > UINT32_MAX - base_count_ - rows_.size())
       return IndexError_InvalidFormat;
     auto &chunks = lists_[list];
@@ -106,9 +106,12 @@ int IVFChunks::append(uint32_t list, uint64_t key, const void *code) {
   ids_.emplace(key, id);
   if (chunk.segment->write(off, &key, sizeof(key)) != sizeof(key) ||
       chunk.segment->write(off + sizeof(key), code, len) != len ||
-      directory_->write(list * sizeof(published), &published,
-                        sizeof(published)) != sizeof(published)) {
+      publication_->write(list * sizeof(published), &published,
+                          sizeof(published)) != sizeof(published)) {
     ids_.erase(key);
+    // A failed data write may already have extended the segment. Restore
+    // the committed length so reopen can still validate the previous tail.
+    chunk.segment->resize(off);
     return IndexError_WriteData;
   }
   rows_.push_back({key, chunk.segment, off + sizeof(key)});

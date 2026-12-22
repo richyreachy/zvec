@@ -83,6 +83,10 @@ class IVFCentroidIndex {
   //! Load Centroid Index From container
   int load(const IndexStorage::Pointer &container, const ailego::Params params);
 
+  int reuse(const IndexStorage::Segment::Pointer &segment,
+            const IndexMeta &target, size_t lists,
+            const ailego::Params &params);
+
   //! Retrieve centroid count of the index
   size_t centroids_count() const {
     return centroids_count_;
@@ -237,6 +241,7 @@ class IVFCentroidIndex {
   ailego::Params searcher_params_{};
   ailego::Params quantizer_params_{};
 
+  std::vector<char> reused_data_;
   const void *data_{};
   size_t size_{};
   size_t centroids_count_{0};

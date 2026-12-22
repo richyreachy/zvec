@@ -125,7 +125,7 @@ int IVFStreamer::open(IndexStorage::Pointer storage, bool read_only) {
   // quantizer was supplied. Legacy postings retain their original metric.
   quantizer_ = entity_->quantizer();
 
-  writable_ = entity_->has_chunks() && !read_only;
+  if (entity_->has_chunks() && !read_only) writable_storage_ = storage;
   magic_ = IndexContext::GenerateMagic();
 
   stats_.set_loaded_count(entity_->vector_count());
@@ -146,7 +146,7 @@ int IVFStreamer::add_with_id_impl(uint32_t id, const void *data,
 
 int IVFStreamer::add_impl(uint64_t key, const void *data,
                           const IndexQueryMeta &meta, Context::Pointer &) try {
-  if (!writable_) return IndexError_Unsupported;
+  if (!writable_storage_) return IndexError_Unsupported;
   if (!data || key == UINT64_MAX || meta.data_type() != IndexMeta::DT_FP32 ||
       meta.data_type() != meta_.data_type() ||
       meta.dimension() != meta_.dimension() ||
@@ -177,7 +177,7 @@ int IVFStreamer::add_impl(uint64_t key, const void *data,
 }
 
 int IVFStreamer::unload() {
-  writable_ = false;
+  writable_storage_.reset();
   append_context_.reset();
   magic_ = 0;
   centroid_index_.reset();

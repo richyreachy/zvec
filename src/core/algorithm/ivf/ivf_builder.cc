@@ -262,6 +262,7 @@ int IVFBuilder::cleanup() {
   cluster_params_.clear();
 
   labels_.clear();
+  centroid_source_.reset();
   centroid_index_.reset();
   searcher_centroid_index_.reset();
   holder_.reset();
@@ -321,6 +322,19 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
   }
   if (turbo_quantizer_) {
     converted_meta_.set_quantizer(std::string(), 0, ailego::Params());
+  }
+
+  if (centroid_source_ && !converter_ && centroid_num_vec_.size() == 1) {
+    auto candidate = std::make_shared<IVFCentroidIndex>();
+    int ret = candidate->reuse(centroid_source_, converted_meta_,
+                               centroid_num_vec_.front(), params_);
+    centroid_source_.reset();
+    if (ret == 0) {
+      centroid_index_ = std::move(candidate);
+      state_ = TRAINED;
+      return 0;
+    }
+    if (ret != IndexError_Mismatch) return ret;
   }
 
   ailego::Params train_params;

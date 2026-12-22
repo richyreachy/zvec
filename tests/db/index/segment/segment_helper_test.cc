@@ -675,7 +675,7 @@ TEST_F(SegmentHelperTest, StreamingIvfReusesOnlyCompatibleUnfilteredBase) {
     ASSERT_TRUE(storage);
     ASSERT_EQ(0, storage->init({}));
     ASSERT_EQ(0, storage->open(path, false));
-    auto dir = storage->get("ivf.stream.v1.counts");
+    auto dir = storage->get("ivf.stream.v1.published");
     ASSERT_TRUE(dir);
     std::vector<uint32_t> counts(dir->data_size() / sizeof(uint32_t));
     ASSERT_EQ(dir->data_size(), dir->fetch(0, counts.data(), dir->data_size()));
@@ -704,6 +704,35 @@ TEST_F(SegmentHelperTest, StreamingIvfReusesOnlyCompatibleUnfilteredBase) {
   check("changed", other, nullptr, 0);
   EXPECT_EQ(64U, base->doc_count());
   EXPECT_TRUE(base->close().ok());
+
+  // Same field definition on reopen, but the underlying base is sealed.
+  auto legacy = field;
+  auto sealed = *params;
+  sealed.set_streaming(false);
+  legacy.set_index_params(sealed);
+  auto status = SegmentHelper::MergeWithOptionalReuse(
+      col_path + "/legacy", legacy, {source}, nullptr, 1, nullptr);
+  ASSERT_TRUE(status.ok()) << status.message();
+  base = std::make_shared<VectorColumnIndexer>(col_path + "/legacy", field);
+  ASSERT_TRUE(base->open({true, false, true}).ok());
+  EXPECT_FALSE(base->has_streaming_format());
+  check("rebuilt", field, nullptr, 0);
+  EXPECT_EQ(64U, base->doc_count());
+  EXPECT_TRUE(base->close().ok());
+
+  auto centers = [&](const std::string &name) {
+    auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+    EXPECT_EQ(0, storage->init({}));
+    EXPECT_EQ(0, storage->open(col_path + "/" + name, false));
+    auto segment = storage->get("ivf.centroid");
+    if (!segment) return std::string{};
+    std::string bytes(segment->data_size(), '\0');
+    EXPECT_EQ(bytes.size(), segment->fetch(0, bytes.data(), bytes.size()));
+    return bytes;
+  };
+  auto original = centers("legacy");
+  ASSERT_FALSE(original.empty());
+  EXPECT_EQ(original, centers("rebuilt"));
   EXPECT_TRUE(source->close().ok());
   EXPECT_TRUE(tail->close().ok());
 }

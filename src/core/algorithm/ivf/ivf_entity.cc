@@ -21,6 +21,7 @@
 #include <core/quantizer/quantizer_params.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include "metric/metric_params.h"
+#include "utility/index_stream_format.h"
 #include "ivf_utility.h"
 namespace zvec {
 namespace core {
@@ -955,7 +956,12 @@ int IVFEntity::load(const IndexStorage::Pointer &container) {
     return IndexError_InvalidFormat;
   }
 
-  if (container->has(IVFChunks::kDirectory)) {
+  bool streaming = false;
+  ret = IndexStreamFormat::read(*container, &streaming);
+  if (ret != 0 || streaming != container->has(IVFChunks::kPublished) ||
+      container->has("ivf.stream.v1.counts"))
+    return IndexError_InvalidFormat;
+  if (streaming) {
     if (!quantizer_ || features_ || packed_quantizer_ ||
         quantizer_->quantized_datapoint_vector_length() !=
             meta_.element_size() ||

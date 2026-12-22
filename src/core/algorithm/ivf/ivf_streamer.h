@@ -48,7 +48,8 @@ class IVFStreamer : public IndexStreamer {
                Context::Pointer &context) override;
 
   int flush(uint64_t /*check_point*/) override {
-    return 0;
+    std::lock_guard lock(append_mutex_);
+    return writable_storage_ ? writable_storage_->flush() : 0;
   }
   int close() override {
     return this->unload();
@@ -108,6 +109,10 @@ class IVFStreamer : public IndexStreamer {
     return context.magic() == magic_;
   }
 
+  size_t list_count() const {
+    return entity_ ? entity_->inverted_list_count() : 0;
+  }
+
   const IndexMeta &posting_meta() const {
     return entity_ ? entity_->meta() : meta_;
   }
@@ -154,7 +159,7 @@ class IVFStreamer : public IndexStreamer {
   turbo::Quantizer::Pointer quantizer_{};
   uint32_t bruteforce_threshold_{kDefaultBfThreshold};
   uint32_t magic_{0};
-  bool writable_{false};
+  IndexStorage::Pointer writable_storage_;
   std::mutex append_mutex_;
   IndexSearcher::Context::Pointer append_context_;
   Stats stats_{};

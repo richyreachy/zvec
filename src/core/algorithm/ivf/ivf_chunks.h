@@ -26,7 +26,7 @@ namespace zvec::core {
 // private to an open instance; only document keys need to survive a restart.
 class IVFChunks {
  public:
-  static constexpr const char *kDirectory = "ivf.stream.v1.counts";
+  static constexpr const char *kPublished = "ivf.stream.v1.published";
   static constexpr uint32_t kCapacity = 128;
 
   explicit IVFChunks(uint32_t base_count, size_t code_size)
@@ -72,7 +72,7 @@ class IVFChunks {
   const uint32_t base_count_;
   const size_t stride_;
   IndexStorage::Pointer storage_;
-  IndexStorage::Segment::Pointer directory_;
+  IndexStorage::Segment::Pointer publication_;
   mutable std::shared_mutex mutex_;
   std::vector<std::vector<Chunk>> lists_;
   std::vector<Row> rows_;

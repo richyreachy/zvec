@@ -13,8 +13,10 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <random>
+#include <thread>
 #include <gtest/gtest.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
@@ -125,6 +127,7 @@ TEST_F(IVFStreaming, GrowReopenAndReuseContext) {
     }
     ASSERT_EQ(0, reader->close());
   }
+  param->streaming = false;  // The file marker selects the reader.
   auto buffered = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_EQ(0, buffered->open(path, {Storage::kBufferPool, false, true}));
   check(buffered.get(), kBase, kBase + 1);
@@ -170,7 +173,7 @@ TEST_F(IVFStreaming, QueryAndRejectCorruptDirectory) {
   ASSERT_TRUE(storage);
   ASSERT_EQ(0, storage->init({}));
   ASSERT_EQ(0, storage->open(path, false));
-  auto counts = storage->get(core::IVFChunks::kDirectory);
+  auto counts = storage->get(core::IVFChunks::kPublished);
   ASSERT_TRUE(counts);
   uint32_t bogus = core::IVFChunks::kCapacity + 1;
   ASSERT_EQ(sizeof(bogus), counts->write(0, &bogus, sizeof(bogus)));
@@ -200,8 +203,107 @@ TEST_F(IVFStreaming, SealedFilesCannotBeAppended) {
   build(index.get());
   EXPECT_NE(0, index->add(row(kBase), kBase));
   ASSERT_EQ(0, index->close());
+  auto reader = IndexFactory::CreateAndInitIndex(*params());
+  ASSERT_EQ(0, reader->open(path, {Storage::kMMAP, false, true}));
+  EXPECT_FALSE(reader->has_streaming_format());
+  check(reader.get(), 1, 1);
+  ASSERT_EQ(0, reader->close());
   auto writable = IndexFactory::CreateAndInitIndex(*params());
   EXPECT_NE(0, writable->open(path, {Storage::kMMAP, false}));
 }
+TEST_F(IVFStreaming, ConcurrentAppendsAndFlushKeepPublishedRows) {
+  auto index = IndexFactory::CreateAndInitIndex(*params());
+  ASSERT_TRUE(index);
+  build(index.get());
+  constexpr uint32_t writers = 4, rows = 520;
+  std::atomic<unsigned> ready{0};
+  std::vector<std::thread> threads;
+  for (uint32_t w = 0; w < writers; ++w) {
+    threads.emplace_back([&, w] {
+      ++ready;
+      while (ready < writers) std::this_thread::yield();
+      for (uint32_t i = w; i < rows; i += writers) {
+        ASSERT_EQ(0, index->add(row(i % kBase), kBase + i));
+        if (i % 64 == w) check(index.get(), kBase + i, i % kBase);
+      }
+    });
+  }
+  while (ready < writers) std::this_thread::yield();
+  for (int i = 0; i < 4; ++i) EXPECT_EQ(0, index->flush());
+  for (auto &thread : threads) thread.join();
+  ASSERT_EQ(kBase + rows, index->get_doc_count());
+  ASSERT_EQ(0, index->close());
+  auto reader = IndexFactory::CreateAndInitIndex(*params());
+  ASSERT_EQ(0, reader->open(path, {Storage::kMMAP, false, true}));
+  ASSERT_EQ(kBase + rows, reader->get_doc_count());
+  for (uint32_t i = 0; i < rows; i += 31)
+    check(reader.get(), kBase + i, i % kBase);
+  ASSERT_EQ(0, reader->close());
+}
+
+TEST_F(IVFStreaming, NeverDiscardAnUnversionedTail) {
+  auto index = IndexFactory::CreateAndInitIndex(*params());
+  ASSERT_TRUE(index);
+  build(index.get());
+  ASSERT_EQ(0, index->add(row(kBase), kBase));
+  ASSERT_EQ(0, index->close());
+
+  // Simulate a missing marker while preserving the complete base and tail.
+  auto input = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+  auto output = core::IndexFactory::CreateStorage("MMapFileStorage");
+  const std::string broken = path + ".unmarked";
+  test_util::RemoveTestFiles(broken);
+  ASSERT_EQ(0, input->init({}));
+  ASSERT_EQ(0, output->init({}));
+  ASSERT_EQ(0, input->open(path, false));
+  ASSERT_EQ(0, output->open(broken, true));
+  for (const auto &[name, segment] : input->get_all()) {
+    if (name == "IndexStreamVersion" || output->has(name)) continue;
+    ASSERT_EQ(0, output->append(name, segment->capacity()));
+    std::string bytes(segment->data_size(), '\0');
+    ASSERT_EQ(bytes.size(), segment->fetch(0, bytes.data(), bytes.size()));
+    ASSERT_EQ(bytes.size(),
+              output->get(name)->write(0, bytes.data(), bytes.size()));
+  }
+  ASSERT_EQ(0, input->close());
+  ASSERT_EQ(0, output->close());
+  auto param = params();
+  param->streaming = false;
+  auto reader = IndexFactory::CreateAndInitIndex(*param);
+  EXPECT_NE(0, reader->open(broken, {Storage::kMMAP, false, true}));
+  test_util::RemoveTestFiles(broken);
+}
+
+TEST_F(IVFStreaming, VersionIsRequiredBeforeFirstAppend) {
+  auto param = params();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_TRUE(index);
+  build(index.get());
+  EXPECT_TRUE(index->has_streaming_format());
+  ASSERT_EQ(0, index->close());
+
+  auto storage = core::IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, false));
+  auto version = storage->get("IndexStreamVersion");
+  ASSERT_TRUE(version);
+  uint32_t value = 0;
+  ASSERT_EQ(sizeof(value), version->data_size());
+  ASSERT_EQ(sizeof(value), version->fetch(0, &value, sizeof(value)));
+  EXPECT_EQ(1U, value);
+  value = 99;
+  ASSERT_EQ(sizeof(value), version->write(0, &value, sizeof(value)));
+  version.reset();
+  ASSERT_EQ(0, storage->flush());
+  ASSERT_EQ(0, storage->close());
+  for (bool streaming : {true, false}) {
+    param->streaming = streaming;
+    auto reader = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_TRUE(reader);
+    EXPECT_NE(0, reader->open(
+                     path, {StorageOptions::StorageType::kMMAP, false, true}));
+  }
+}
+
 }  // namespace
 }  // namespace zvec::core_interface
