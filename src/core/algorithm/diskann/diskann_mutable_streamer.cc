@@ -14,6 +14,7 @@
 #if RABITQ_SUPPORTED
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <set>
 #include <shared_mutex>
 #include <unordered_map>
@@ -23,6 +24,7 @@
 #include "algorithm/hnsw_rabitq/rabitq_params.h"
 #include "algorithm/vamana/vamana_streamer.h"
 #include "turbo/quantizer/rabit_quantizer/rabit_quantizer.h"
+#include "utility/index_stream_format.h"
 #include "diskann_chunk_store.h"
 #include "diskann_params.h"
 
@@ -95,7 +97,10 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
     const auto published_name = DiskAnnChunkStore::segment_name("published");
     auto metadata = stg->get(codec_name);
     const bool existing = metadata != nullptr;
-    if (existing != stg->has(DiskAnnChunkStore::segment_name("graph.meta")) ||
+    bool streaming = false;
+    if (IndexStreamFormat::read(*stg, &streaming) != 0 ||
+        streaming != existing ||
+        existing != stg->has(DiskAnnChunkStore::segment_name("graph.meta")) ||
         existing != stg->has(DiskAnnChunkStore::segment_name("graph.header")) ||
         existing != stg->has(published_name))
       return IndexError_InvalidFormat;
@@ -106,6 +111,8 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
         return IndexError_InvalidFormat;
       std::string blob;
       int ret = codec_->serialize(&blob);
+      if (ret != 0) return ret;
+      ret = IndexStreamFormat::write(*stg);
       if (ret != 0) return ret;
       if (stg->append(codec_name, blob.size()) != 0 ||
           !(metadata = stg->get(codec_name)) ||
@@ -146,6 +153,7 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
       VamanaStreamer::close();
       return IndexError_InvalidFormat;
     }
+    chunks_->account_auxiliary_chunk(stg->get(IndexStreamFormat::kSegment));
     chunks_->account_auxiliary_chunk(metadata);
     chunks_->account_auxiliary_chunk(publication);
     ret = load_pages(stg, published);
@@ -162,11 +170,13 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
 
   int flush(uint64_t cp) override {
     std::unique_lock<std::shared_mutex> lock(lock_);
+    idle_.wait(lock, [this] { return pending_.empty(); });
     if (!storage_ || read_only_ || failed_) return IndexError_NoReady;
     return VamanaStreamer::flush(cp);
   }
   int close() override {
     std::unique_lock<std::shared_mutex> lock(lock_);
+    idle_.wait(lock, [this] { return pending_.empty(); });
     if (!storage_) return IndexError_NoReady;
     int ret = VamanaStreamer::close();
     publication_.reset();
@@ -226,6 +236,7 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
   }
   IndexProvider::Pointer create_provider() const override {
     std::shared_lock<std::shared_mutex> lock(lock_);
+    idle_.wait(lock, [this] { return pending_.empty(); });
     if (!storage_ || failed_) return nullptr;
     if (id_to_node_.empty()) return VamanaStreamer::create_provider();
 
@@ -255,20 +266,24 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
     std::shared_lock<std::shared_mutex> lock(lock_);
     if (!storage_ || failed_) return IndexError_NoReady;
     uint32_t node = node_for_id(id);
-    return node == kInvalidNodeId ? IndexError_NoExist
-                                  : graph().get_vector(node, block);
+    return node == kInvalidNodeId || pending_.count(node)
+               ? IndexError_NoExist
+               : graph().get_vector(node, block);
   }
   const void *get_vector_by_id(uint32_t id) const override {
     std::shared_lock<std::shared_mutex> lock(lock_);
     if (!storage_ || failed_) return nullptr;
     uint32_t node = node_for_id(id);
-    return node == kInvalidNodeId ? nullptr : graph().get_vector(node);
+    return node == kInvalidNodeId || pending_.count(node)
+               ? nullptr
+               : graph().get_vector(node);
   }
   int get_vector(uint64_t key,
                  IndexStorage::MemoryBlock &block) const override {
     std::shared_lock<std::shared_mutex> lock(lock_);
     if (!storage_ || failed_) return IndexError_NoReady;
-    if (key == kInvalidKey) return IndexError_NoExist;
+    if (key == kInvalidKey || pending_.count(graph().get_id(key)))
+      return IndexError_NoExist;
     return graph().get_vector_by_key(key, block);
   }
   int get_vector_by_key(uint64_t key,
@@ -277,7 +292,8 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
   }
   const void *get_vector(uint64_t key) const override {
     std::shared_lock<std::shared_mutex> lock(lock_);
-    return storage_ && !failed_ && key != kInvalidKey
+    return storage_ && !failed_ && key != kInvalidKey &&
+                   !pending_.count(graph().get_id(key))
                ? graph().get_vector_by_key(key)
                : nullptr;
   }
@@ -288,6 +304,7 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
   int search_bf_impl(const void *q, const IndexQueryMeta &m, uint32_t count,
                      ContextPointer &ctx) const override {
     std::shared_lock<std::shared_mutex> lock(lock_);
+    idle_.wait(lock, [this] { return pending_.empty(); });
     if (!storage_ || failed_) return IndexError_NoReady;
     return translate_results(VamanaStreamer::search_bf_impl(q, m, count, ctx),
                              count, ctx);
@@ -297,6 +314,7 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
                                const IndexQueryMeta &m, uint32_t count,
                                ContextPointer &ctx) const override {
     std::shared_lock<std::shared_mutex> lock(lock_);
+    idle_.wait(lock, [this] { return pending_.empty(); });
     if (!storage_ || failed_) return IndexError_NoReady;
     return translate_results(
         VamanaStreamer::search_bf_by_p_keys_impl(q, keys, m, count, ctx), count,
@@ -380,17 +398,26 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
 
   int append(uint64_t key, const void *v, const IndexQueryMeta &m,
              ContextPointer &ctx, const uint32_t *requested_id) {
+    auto *context = dynamic_cast<VamanaContext *>(ctx.get());
+    std::vector<char> code;
+    {
+      std::shared_lock<std::shared_mutex> read(lock_);
+      if (!storage_ || read_only_ || failed_) return IndexError_NoReady;
+      if (check_params(v, m) != 0 || !context ||
+          context->magic() != graph_magic() || key == kInvalidKey)
+        return IndexError_InvalidArgument;
+      auto x = floats(v);
+      if (x.empty()) return IndexError_InvalidArgument;
+      code.resize(code_size_);
+      codec_->quantize_data(x.data(), code.data());
+    }
+
+    // Reserve and initialize one row before any reverse edge can expose it.
     std::unique_lock<std::shared_mutex> lock(lock_);
-    if (!storage_ || read_only_ || failed_) return IndexError_NoReady;
-    if (check_params(v, m) != 0 || !ctx || ctx->magic() != graph_magic() ||
-        key == kInvalidKey)
-      return IndexError_InvalidArgument;
+    if (!storage_ || read_only_ || failed_ || context->magic() != graph_magic())
+      return IndexError_NoReady;
     if (graph().get_id(key) != kInvalidNodeId) return IndexError_Exist;
     if (graph().doc_cnt() >= docs_hard_limit()) return IndexError_IndexFull;
-    auto x = floats(v);
-    if (x.empty()) return IndexError_InvalidArgument;
-    std::vector<char> code(code_size_);
-    codec_->quantize_data(x.data(), code.data());
     const uint32_t node = graph().doc_cnt();
     uint32_t id = requested_id ? *requested_id : node;
     if (node_for_id(id) != kInvalidNodeId) {
@@ -418,12 +445,15 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
     if (seg->write(off, code.data(), code_size_) != code_size_ ||
         seg->resize(off + code_size_) != off + code_size_)
       return IndexError_WriteData;
-    // The graph publication is last. A failed code write cannot expose a node;
-    // readers never traverse edges while the reverse lists are being pruned.
-    ret = VamanaStreamer::add_impl(key, v, m, ctx);
+    node_id_t allocated;
+    ret = graph().add_vector(key, v, &allocated);
     if (ret != 0) {
       failed_ = ret != IndexError_IndexFull || graph().doc_cnt() != node;
       return ret;
+    }
+    if (allocated != node) {
+      failed_ = true;
+      return IndexError_InvalidFormat;
     }
     if (node != id) {
       const IdOverride entry{node, id};
@@ -436,7 +466,29 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
       id_to_node_.emplace(id, node);
       node_to_id_.emplace(node, id);
     }
-    const uint32_t count = graph().doc_cnt();
+    // The entry point is installed under the directory lock. Later writers
+    // can search and prune concurrently with each other and with graph reads.
+    if (node == 0) {
+      ret = link_node(node, context);
+    } else {
+      pending_.insert(node);
+      lock.unlock();
+      {
+        std::shared_lock<std::shared_mutex> read(lock_);
+        ret = failed_ ? IndexError_NoReady : link_node(node, context);
+      }
+      lock.lock();
+      pending_.erase(node);
+      if (pending_.empty()) idle_.notify_all();
+    }
+    if (ret != 0 || failed_) {
+      failed_ = true;
+      return ret != 0 ? ret : IndexError_NoReady;
+    }
+    record_insert();
+    // A later writer can finish first. Never persist a count across a gap.
+    const uint32_t count =
+        pending_.empty() ? graph().doc_cnt() : *pending_.begin();
     if (publication_->write(0, &count, sizeof(count)) != sizeof(count)) {
       failed_ = true;
       return IndexError_WriteData;
@@ -496,6 +548,8 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
       }
       return 0;
     };
+    std::vector<node_id_t> neighbors;
+    neighbors.reserve(graph().max_degree());
     int ret = enqueue(graph().entry_point());
     if (ret != 0) return ret;
     while (!frontier.empty()) {
@@ -513,11 +567,16 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
             results.erase(std::prev(results.end()));
         }
       }
-      auto neighbors = graph().get_neighbors(id);
-      if (!neighbors.data || neighbors.size() > graph().max_degree())
-        return IndexError_ReadData;
-      for (size_t i = 0; i < neighbors.size(); ++i) {
-        ret = enqueue(neighbors[i]);
+      {
+        std::lock_guard<std::mutex> guard(neighbor_lock(id));
+        auto row = graph().get_neighbors(id);
+        if (!row.data || row.size() > graph().max_degree())
+          return IndexError_ReadData;
+        neighbors.clear();
+        for (size_t i = 0; i < row.size(); ++i) neighbors.push_back(row[i]);
+      }
+      for (auto neighbor : neighbors) {
+        ret = enqueue(neighbor);
         if (ret != 0) return ret;
       }
     }
@@ -535,6 +594,9 @@ class DiskAnnMutableStreamer final : public VamanaStreamer {
 
   std::shared_ptr<DiskAnnChunkStore> chunks_;
   mutable std::shared_mutex lock_;
+  // Direct lookups bypass graph traversal, so hide rows still being linked.
+  std::set<node_id_t> pending_;
+  mutable std::condition_variable_any idle_;
   IndexStorage::Pointer storage_;
   IndexStorage::Segment::Pointer publication_;
   std::unique_ptr<turbo::RabitQuantizer> codec_;

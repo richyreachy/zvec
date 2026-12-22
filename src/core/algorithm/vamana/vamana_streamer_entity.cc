@@ -312,17 +312,17 @@ int VamanaStreamerEntity::update_neighbors(
   return 0;
 }
 
-void VamanaStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
-                                        node_id_t neighbor_id) {
+int VamanaStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
+                                       node_id_t neighbor_id) {
   auto loc = get_neighbor_chunk_loc(id);
-  if (size >= max_degree()) return;
+  if (size >= max_degree()) return IndexError_InvalidArgument;
 
   // Read current neighbors
   IndexStorage::MemoryBlock mem_block;
   size_t ret = loc.first->read(loc.second, mem_block, neighbor_size_);
   if (ailego_unlikely(ret != neighbor_size_)) {
     LOG_ERROR("Read neighbor header failed, ret=%zu", ret);
-    return;
+    return IndexError_ReadData;
   }
 
   // Copy to mutable buffer, update, and write back
@@ -335,7 +335,9 @@ void VamanaStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
   ret = loc.first->write(loc.second, buffer.data(), neighbor_size_);
   if (ailego_unlikely(ret != neighbor_size_)) {
     LOG_ERROR("Write neighbor failed, ret=%zu", ret);
+    return IndexError_WriteData;
   }
+  return 0;
 }
 
 void VamanaStreamerEntity::update_entry_point(node_id_t ep) {
@@ -457,21 +459,22 @@ int VamanaStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
 int VamanaStreamerEntity::close() {
   LOG_DEBUG("close Vamana index");
   std::lock_guard<std::mutex> lock(mutex_);
-  flush_header();
+  int ret = flush_header();
   mutable_header()->reset();
   keys_map_->clear();
   header_.clear();
   node_chunks_.clear();
   dist_chunks_.clear();
   dist_loaded_ = false;
-  return broker_->close();
+  int close_ret = broker_->close();
+  return ret != 0 ? ret : close_ret;
 }
 
 int VamanaStreamerEntity::flush(uint64_t checkpoint) {
   LOG_INFO("Flush Vamana index, curDocs=%u", doc_cnt());
   std::lock_guard<std::mutex> lock(mutex_);
-  flush_header();
-  return broker_->flush(checkpoint);
+  int ret = flush_header();
+  return ret != 0 ? ret : broker_->flush(checkpoint);
 }
 
 int VamanaStreamerEntity::dump(const IndexDumper::Pointer &dumper) {
@@ -727,9 +730,10 @@ int VamanaContiguousStreamerEntity::update_neighbors(
   return 0;
 }
 
-void VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
-                                                  node_id_t neighbor_id) {
-  VamanaMmapStreamerEntity::add_neighbor(id, size, neighbor_id);
+int VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
+                                                 node_id_t neighbor_id) {
+  int ret = VamanaMmapStreamerEntity::add_neighbor(id, size, neighbor_id);
+  if (ret != 0) return ret;
   if (ailego_likely(graph_base_ != nullptr && id < graph_capacity_) &&
       size < max_degree()) {
     ailego_assert_with(*packed_degree(id) == size,
@@ -737,6 +741,7 @@ void VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
     mutable_packed_adjacency(id)[size] = neighbor_id;
     *mutable_packed_degree(id) = size + 1;
   }
+  return 0;
 }
 
 // ============================================================================
@@ -870,9 +875,9 @@ const dist_t *VamanaStreamerEntity::get_neighbor_dists(node_id_t id) const {
   return static_cast<const dist_t *>(buffer.assign(ptr, dist_entry_size_));
 }
 
-void VamanaStreamerEntity::update_neighbor_dists(
+int VamanaStreamerEntity::update_neighbor_dists(
     node_id_t id, const std::vector<std::pair<node_id_t, dist_t>> &neighbors) {
-  if (!dist_loaded_) return;
+  if (!dist_loaded_) return 0;
 
   auto loc = get_dist_chunk_loc(id);
   // Dist chunk must have been pre-allocated by add_vector or
@@ -880,7 +885,7 @@ void VamanaStreamerEntity::update_neighbor_dists(
   if (ailego_unlikely(loc.first >= dist_chunks_.size() ||
                       dist_chunks_[loc.first] == nullptr)) {
     LOG_ERROR("Dist chunk %u not allocated for node %u", loc.first, id);
-    return;
+    return IndexError_WriteData;
   }
 
   // Write distances: fill max_degree slots, zero-pad unused slots
@@ -889,18 +894,26 @@ void VamanaStreamerEntity::update_neighbor_dists(
   for (size_t i = 0; i < neighbors.size() && i < max_deg; ++i) {
     dists[i] = neighbors[i].second;
   }
-  dist_chunks_[loc.first]->write(loc.second, dists.data(), dist_entry_size_);
+  return dist_chunks_[loc.first]->write(loc.second, dists.data(),
+                                        dist_entry_size_) == dist_entry_size_
+             ? 0
+             : IndexError_WriteData;
 }
 
-void VamanaStreamerEntity::set_neighbor_dist(node_id_t id, uint32_t idx,
-                                             dist_t dist) {
-  if (!dist_loaded_) return;
+int VamanaStreamerEntity::set_neighbor_dist(node_id_t id, uint32_t idx,
+                                            dist_t dist) {
+  if (!dist_loaded_) return 0;
 
   auto loc = get_dist_chunk_loc(id);
-  if (ailego_unlikely(loc.first >= dist_chunks_.size())) return;
+  if (ailego_unlikely(loc.first >= dist_chunks_.size() ||
+                      !dist_chunks_[loc.first]))
+    return IndexError_WriteData;
 
   uint32_t offset = loc.second + idx * sizeof(dist_t);
-  dist_chunks_[loc.first]->write(offset, &dist, sizeof(dist_t));
+  return dist_chunks_[loc.first]->write(offset, &dist, sizeof(dist_t)) ==
+                 sizeof(dist_t)
+             ? 0
+             : IndexError_WriteData;
 }
 
 // calculate_medoid: Compute the medoid (entry point) following DiskANN's

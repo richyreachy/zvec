@@ -20,6 +20,7 @@
 #if DISKANN_SUPPORTED
 #include "algorithm/diskann/diskann_params.h"
 #include "algorithm/vamana/vamana_params.h"
+#include "utility/index_stream_format.h"
 #include "utility/utility_params.h"
 #include "holder_builder.h"
 #endif
@@ -154,7 +155,7 @@ int DiskAnnIndex::create_and_init_streamer(const BaseIndexParam &param) {
 
 int DiskAnnIndex::open(const std::string &file_path,
                        StorageOptions storage_options) {
-  if (param_.streaming) {
+  if (param_.streaming && !storage_options.read_only) {
     int ret = Index::open(file_path, storage_options);
     if (ret == 0) is_trained_ = true;  // searchable before the first insert
     return ret;
@@ -209,6 +210,23 @@ int DiskAnnIndex::open(const std::string &file_path,
       LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),
                 core::IndexError::What(ret));
       return core::IndexError_Runtime;
+    }
+    bool streaming = false;
+    ret = core::IndexStreamFormat::read(*storage_, &streaming);
+    if (ret != 0) return ret;
+    if (streaming != param_.streaming) {
+      if (!storage_options.read_only) return core::IndexError_Mismatch;
+      auto actual = param_;
+      actual.streaming = streaming;
+      ret = create_and_init_streamer(actual);
+      if (ret != 0) return ret;
+    }
+    if (streaming) {
+      ret = storage_->close();
+      if (ret != 0) return ret;
+      ret = Index::open(file_path, storage_options);
+      if (ret == 0) is_trained_ = true;
+      return ret;
     }
     if (streamer_ == nullptr || streamer_->open(storage_) != 0) {
       LOG_ERROR("Failed to open streamer, path: %s", file_path_.c_str());

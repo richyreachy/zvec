@@ -221,6 +221,7 @@ TEST(DiskAnnStreaming, PersistsDiskAnnV1Segments) {
     EXPECT_TRUE(storage->has(std::string("diskann.stream.v1.") + name)) << name;
   }
   for (const auto &entry : storage->get_all()) {
+    if (entry.first == "IndexStreamVersion") continue;
     if (entry.first == "IndexMeta" || entry.first == "IndexVersion") continue;
     EXPECT_EQ(0U, entry.first.find("diskann.stream.v1.")) << entry.first;
   }
@@ -553,6 +554,99 @@ TEST(DiskAnnStreaming, AlternatesWithStaticDiskAnnOnSameThread) {
   expect_nearest(*online, 1072);
   ASSERT_EQ(0, offline->close());
   ASSERT_EQ(0, online->close());
+
+  auto legacy = IndexFactory::CreateAndInitIndex(*mutable_param);
+  ASSERT_EQ(0, legacy->open(static_path,
+                            {StorageOptions::StorageType::kMMAP, false, true}));
+  EXPECT_FALSE(legacy->has_streaming_format());
+  expect_nearest(*legacy, 13);
+  ASSERT_EQ(0, legacy->close());
+  auto stream = IndexFactory::CreateAndInitIndex(*static_param);
+  ASSERT_EQ(0, stream->open(mutable_path,
+                            {StorageOptions::StorageType::kMMAP, false, true}));
+  EXPECT_TRUE(stream->has_streaming_format());
+  expect_nearest(*stream, 1072);
+  ASSERT_EQ(0, stream->close());
+  auto writable = IndexFactory::CreateAndInitIndex(*mutable_param);
+  EXPECT_NE(0, writable->open(static_path,
+                              {StorageOptions::StorageType::kMMAP, false}));
+}
+TEST(DiskAnnStreaming, VersionIsRequiredBeforeFirstAppend) {
+  const std::string path = "diskann_stream_format";
+  auto cleanup =
+      ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+  auto param = parameter(false, MetricType::kL2sq);
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_TRUE(index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  EXPECT_TRUE(index->has_streaming_format());
+  ASSERT_EQ(0, index->close());
+
+  auto storage = core::IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, false));
+  auto version = storage->get("IndexStreamVersion");
+  ASSERT_TRUE(version);
+  uint32_t value = 0;
+  ASSERT_EQ(sizeof(value), version->data_size());
+  ASSERT_EQ(sizeof(value), version->fetch(0, &value, sizeof(value)));
+  EXPECT_EQ(1U, value);
+  value = 99;
+  ASSERT_EQ(sizeof(value), version->write(0, &value, sizeof(value)));
+  version.reset();
+  ASSERT_EQ(0, storage->flush());
+  ASSERT_EQ(0, storage->close());
+  for (bool streaming : {true, false}) {
+    param->streaming = streaming;
+    auto reader = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_TRUE(reader);
+    EXPECT_NE(0, reader->open(
+                     path, {StorageOptions::StorageType::kMMAP, false, true}));
+  }
+}
+
+TEST(DiskAnnStreaming, ParallelWritersPublishCompleteRows) {
+  const std::string path = "diskann_stream_parallel";
+  auto cleanup =
+      ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+  auto param = parameter(false, MetricType::kL2sq);
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_TRUE(index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  constexpr uint32_t writers = 4, rows = 512;
+  std::atomic<unsigned> ready{0}, winners{0};
+  std::vector<std::thread> threads;
+  for (uint32_t w = 0; w < writers; ++w) {
+    threads.emplace_back([&, w] {
+      ++ready;
+      while (ready < writers) std::this_thread::yield();
+      if (add(*index, rows) == 0) ++winners;
+      for (uint32_t id = w; id < rows; id += writers) {
+        ASSERT_EQ(0, add(*index, id));
+        VectorDataBuffer data;
+        ASSERT_EQ(0, index->fetch(id, &data));
+        auto vec = vector_for(id);
+        const auto &bytes =
+            std::get<DenseVectorBuffer>(data.vector_buffer).data;
+        ASSERT_EQ(kDim * sizeof(float), bytes.size());
+        EXPECT_EQ(0, std::memcmp(bytes.data(), vec.data(), bytes.size()));
+      }
+    });
+  }
+  while (ready < writers) std::this_thread::yield();
+  for (size_t i = 0; i < 4; ++i) EXPECT_EQ(0, index->flush());
+  for (auto &t : threads) t.join();
+  EXPECT_EQ(1U, winners);
+  ASSERT_EQ(rows + 1, index->get_doc_count());
+  ASSERT_EQ(0, index->flush());
+  ASSERT_EQ(0, index->close());
+  auto reopened = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0,
+            reopened->open(path, {StorageOptions::StorageType::kMMAP, false}));
+  ASSERT_EQ(rows + 1, reopened->get_doc_count());
+  ASSERT_EQ(0, add(*reopened, rows + 1));
+  expect_nearest(*reopened, rows + 1);
+  ASSERT_EQ(0, reopened->close());
 }
 }  // namespace
 }  // namespace zvec::core_interface

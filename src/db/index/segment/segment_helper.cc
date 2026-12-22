@@ -776,7 +776,7 @@ bool CanReuseFirstIndexer(const std::vector<VectorColumnIndexer::Ptr> &indexers,
   if (output_field.index_type() == IndexType::DISKANN) {
     const auto &params =
         static_cast<const DiskAnnIndexParams &>(*output_field.index_params());
-    return params.streaming() &&
+    return params.streaming() && indexers.front()->has_streaming_format() &&
            indexers.front()->field_schema() == output_field;
   }
   if (output_field.index_type() != IndexType::HNSW &&

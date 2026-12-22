@@ -102,6 +102,10 @@ class VectorColumnIndexer {
   }
 
  public:
+  bool has_streaming_format() const {
+    return index && index->has_streaming_format();
+  }
+
   std::string index_file_path() const {
     return index_file_path_;
   }

@@ -24,6 +24,7 @@
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/interface/index.h>
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/index_stream_format.h"
 #include "utility/utility_params.h"
 
 namespace zvec::core_interface {
@@ -247,6 +248,13 @@ BaseIndexParam::Pointer Index::get_param() const {
 
 bool Index::is_trained() const {
   return is_trained_;
+}
+
+bool Index::has_streaming_format() const {
+  return is_open_ && storage_ &&
+         (param_.index_type == IndexType::kDiskAnn ||
+          param_.index_type == IndexType::kIVF) &&
+         storage_->has(core::IndexStreamFormat::kSegment);
 }
 
 uint32_t Index::get_doc_count() const {
@@ -720,6 +728,9 @@ int Index::flush() {
     LOG_ERROR("Failed to flush streamer");
     return core::IndexError_Runtime;
   }
+  // Chunk streamers flush the storage under their writer lock. A second,
+  // unlocked flush could race the next append.
+  if (has_streaming_format()) return 0;
   if (ailego_unlikely(storage_->flush() != 0)) {
     LOG_ERROR("Failed to flush storage");
     return core::IndexError_Runtime;

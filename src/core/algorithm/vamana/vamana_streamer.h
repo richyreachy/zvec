@@ -130,6 +130,28 @@ class VamanaStreamer : public IndexStreamer {
   const VamanaStreamerEntity &graph() const {
     return *entity_;
   }
+  std::mutex &neighbor_lock(node_id_t id) const {
+    return alg_->neighbor_lock(id);
+  }
+
+  // The caller owns the allocated row and pins the chunk directory while
+  // Vamana builds its outgoing edges and updates reciprocal lists.
+  int link_node(node_id_t node, VamanaContext *ctx) try {
+    ctx->clear();
+    ctx->update_dist_calculator_distance(add_distance_, add_batch_distance_);
+    ctx->check_need_adjuct_ctx(entity_->doc_cnt());
+    int ret = alg_->add_node(node, ctx);
+    if (ret != 0) return ret;
+    return ctx->error() ? IndexError_Runtime : 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+
+  void record_insert() {
+    ++*stats_.mutable_added_count();
+    build_finalized_.store(false);
+  }
+
   size_t docs_hard_limit() const {
     return docs_hard_limit_;
   }

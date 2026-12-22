@@ -32,6 +32,10 @@ class VamanaAlgorithmBase {
 
   virtual ~VamanaAlgorithmBase() = default;
 
+  // Readers take the same shard as reverse-link writers, only while
+  // copying IDs. Distances and pruning run outside the reader lock.
+  virtual std::mutex &neighbor_lock(node_id_t id) const = 0;
+
   virtual int cleanup() = 0;
 
   // Insert a new node into the Vamana graph.
@@ -64,6 +68,10 @@ class VamanaAlgorithm : public VamanaAlgorithmBase {
       : entity_(entity), lock_pool_(kLockCnt) {}
 
   ~VamanaAlgorithm() override = default;
+
+  std::mutex &neighbor_lock(node_id_t id) const override {
+    return lock_pool_[id & kLockMask];
+  }
 
   int cleanup() override {
     return 0;
@@ -99,15 +107,15 @@ class VamanaAlgorithm : public VamanaAlgorithmBase {
   int refine_node(node_id_t id, float alpha, VamanaContext *ctx);
 
   // Update node's neighbors and handle reverse links.
-  void update_neighbors_and_reverse_links(
+  int update_neighbors_and_reverse_links(
       node_id_t id,
       const std::vector<std::pair<node_id_t, dist_t>> &new_neighbors,
       VamanaContext *ctx);
 
   // Check if adding `id` as a reverse neighbor of `neighbor_id` requires
   // pruning, and if so, prune neighbor_id's neighbor list.
-  void reverse_update_neighbor(node_id_t id, node_id_t neighbor_id, dist_t dist,
-                               VamanaContext *ctx);
+  int reverse_update_neighbor(node_id_t id, node_id_t neighbor_id, dist_t dist,
+                              VamanaContext *ctx);
 
  public:
   VamanaAlgorithm(const VamanaAlgorithm &) = delete;
@@ -119,7 +127,9 @@ class VamanaAlgorithm : public VamanaAlgorithmBase {
 
   EntityType &entity_;
   mutable ailego::SpinMutex spin_lock_{};
-  std::vector<std::mutex> lock_pool_{};
+  mutable std::vector<std::mutex> lock_pool_{};
+  // Segment writes also update shared dirty flags and logical lengths.
+  std::mutex storage_mutex_;
 };
 
 }  // namespace core

@@ -680,6 +680,7 @@ TEST_F(SegmentHelperTest, StreamingDiskAnnReusesOnlyCompatibleUnfilteredBase) {
     ASSERT_NE(storage, nullptr);
     ASSERT_EQ(0, storage->init({}));
     ASSERT_EQ(0, storage->open(path, false));
+    EXPECT_TRUE(storage->has("IndexStreamVersion"));
     EXPECT_EQ(expect_reuse, storage->get("diskann.stream.v1.ids.0") != nullptr);
     ASSERT_EQ(0, storage->close());
 
@@ -709,6 +710,36 @@ TEST_F(SegmentHelperTest, StreamingDiskAnnReusesOnlyCompatibleUnfilteredBase) {
   check_merge("new_degree", changed_field, nullptr, false, {0, 1, 2});
   EXPECT_EQ(2U, base->doc_count());
   EXPECT_TRUE(base->close().ok());
+
+  // Reopening a sealed graph with the new schema must not enable copying it
+  // as the writable target. Rebuild every valid row into a fresh chunk file.
+  auto legacy = graph_field;
+  auto sealed = *params;
+  sealed.set_streaming(false);
+  legacy.set_index_params(sealed);
+  auto source =
+      std::make_shared<VectorColumnIndexer>(col_path + "/source", flat_field);
+  ASSERT_TRUE(source->open({true, true}).ok());
+  std::vector<uint32_t> expected;
+  for (uint32_t id = 0; id < 72; ++id) {
+    std::vector<float> row(kDim, static_cast<float>(id));
+    ASSERT_TRUE(
+        source->insert({vector_column_params::DenseVector{row.data()}}, id)
+            .ok());
+    expected.push_back(id);
+  }
+  auto status = SegmentHelper::MergeWithOptionalReuse(
+      col_path + "/legacy", legacy, {source}, nullptr, 1, nullptr);
+  ASSERT_TRUE(status.ok()) << status.message();
+  base =
+      std::make_shared<VectorColumnIndexer>(col_path + "/legacy", graph_field);
+  ASSERT_TRUE(base->open({true, false, true}).ok());
+  EXPECT_FALSE(base->has_streaming_format());
+  expected.push_back(2);
+  check_merge("rebuilt", graph_field, nullptr, false, expected);
+  EXPECT_EQ(72U, base->doc_count());
+  EXPECT_TRUE(base->close().ok());
+  EXPECT_TRUE(source->close().ok());
   EXPECT_TRUE(tail->close().ok());
 }
 #endif
