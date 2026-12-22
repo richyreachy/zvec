@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <cstddef>
 #include <string>
 
 namespace zvec {
@@ -24,6 +25,10 @@ inline const std::string INDEX_VERSION_SEGMENT_NAME = "IndexVersion";
 //! FileLogger
 inline const std::string FILE_LOGGER_PATH = "proxima.file.logger.path";
 
+//! Optional IndexUnpacker limits for read-only mmap and buffer storage.
+inline const std::string READ_STORAGE_UNPACK_LIMITS =
+    "proxima.read_storage.unpack_limits";
+
 //! FileContainer
 inline const std::string FILE_READ_STORAGE_CHECKSUM_VALIDATION =
     "proxima.file.read_storage.checksum_validation";
@@ -33,6 +38,8 @@ inline const std::string FILE_READ_STORAGE_ALONE_FILE_HANDLE =
     "proxima.file.read_storage.alone_file_handle";
 inline const std::string FILE_READ_STORAGE_MEMORY_LOCKED =
     "proxima.file.read_storage.memory_locked";
+inline const std::string FILE_READ_STORAGE_PROCESS_RSS_SCRATCH =
+    "proxima.file.read.storage.process_rss_scratch";
 inline const std::string FILE_READ_STORAGE_MEMORY_WARMUP =
     "proxima.file.read_storage.memory_warmup";
 inline const std::string FILE_READ_STORAGE_MEMORY_SHARED =
@@ -61,15 +68,21 @@ inline const std::string MMAPFILE_READ_STORAGE_FOOTER_OFFSET =
     "proxima.mmap_file.container.footer_offset";
 
 //! BufferReadStorage (read-only storage backed by VecBufferPool)
+inline constexpr std::size_t kBufferReadCopyAlignment = 4096;
 inline const std::string BUFFER_READ_STORAGE_CHECKSUM_VALIDATION =
     "proxima.buffer.read_storage.checksum_validation";
 inline const std::string BUFFER_READ_STORAGE_HEADER_OFFSET =
     "proxima.buffer.read_storage.header_offset";
 inline const std::string BUFFER_READ_STORAGE_FOOTER_OFFSET =
     "proxima.buffer.read_storage.footer_offset";
+// Readers with separately owned workspaces charge mandatory read copies to
+// the process RSS limit, leaving the native pool for cache admission.
+inline const std::string BUFFER_READ_STORAGE_PROCESS_RSS_SCRATCH =
+    "proxima.buffer.read.storage.process_rss_scratch";
 inline const std::string BUFFER_READ_STORAGE_WARMUP_MODE =
     "proxima.buffer.read_storage.warmup_mode";
 inline const std::string BUFFER_READ_STORAGE_WARMUP_NONE = "none";
+inline const std::string BUFFER_READ_STORAGE_WARMUP_AUTO = "auto";
 inline const std::string BUFFER_READ_STORAGE_WARMUP_SEQUENTIAL = "sequential";
 
 //! MMapFileStorage

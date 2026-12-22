@@ -14,6 +14,7 @@
 
 #include "fts_indexer.h"
 #include <zvec/ailego/logger/logger.h>
+#include <zvec/db/doc.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "fts_rocksdb_merge.h"
@@ -22,7 +23,13 @@
 namespace zvec {
 
 FtsIndexer::~FtsIndexer() {
-  close();
+  try {
+    close();
+  } catch (const std::exception &e) {
+    LOG_ERROR("FtsIndexer: exception during destructor close: %s", e.what());
+  } catch (...) {
+    LOG_ERROR("FtsIndexer: unknown exception during destructor close");
+  }
 }
 
 FtsIndexer::Ptr FtsIndexer::CreateAndOpen(const std::string &working_dir,
@@ -107,6 +114,7 @@ Status FtsIndexer::open(const FieldSchemaPtrList &fts_fields, bool create,
     if (!term_freq_cf) {
       // $TF is removed first when sealing; this field cannot accept writes.
       indexer->reset_side_cfs();
+      has_sealed_field_ = true;
     }
     indexers_[name] = indexer;
   }
@@ -257,6 +265,21 @@ Status FtsIndexer::remove_field_indexer(const std::string &field_name) {
   return Status::OK();
 }
 
+Status FtsIndexer::prepare_write(const Doc &doc) const {
+  if (doc.get_operator() == Operator::DELETE) {
+    return Status::OK();
+  }
+  for (const auto &[name, indexer] : indexers_) {
+    if (doc.has_value(name)) {
+      auto pipeline = indexer->write_pipeline();
+      if (!pipeline) {
+        return pipeline.error();
+      }
+    }
+  }
+  return Status::OK();
+}
+
 Status FtsIndexer::insert(const std::string &field_name, uint32_t seg_doc_id,
                           const std::string &text) {
   auto it = indexers_.find(field_name);
@@ -294,6 +317,7 @@ Status FtsIndexer::seal(const std::string &field_name) {
 
   // Drop $TF first: its absence identifies completed conversion on recovery.
   indexer->reset_side_cfs();
+  has_sealed_field_ = true;
   for (const auto &suffix : {kFtsTfSuffix, kFtsMaxTfSuffix, kFtsDocLenSuffix}) {
     if (auto status = fts_ctx_->drop_cf(field_name + suffix); !status.ok()) {
       return status;
@@ -326,6 +350,7 @@ Status FtsIndexer::seal_all() {
   // and any failure must stop cleanup, preserving the recovery invariant.
   for (const auto &[name, indexer] : indexers_) {
     indexer->reset_side_cfs();
+    has_sealed_field_ = true;
   }
   for (const auto &[name, _] : indexers_) {
     for (const auto &suffix :

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "jieba_tokenizer.h"
+#include <utf8proc.h>
 #include <cstdlib>
 #include <fstream>
 #include <zvec/ailego/logger/logger.h>
@@ -64,6 +65,14 @@ static Status check_jieba_file(const std::string &path, bool allow_empty) {
 }
 
 Status JiebaTokenizer::init(const ailego::JsonObject &config) {
+  auto status = configure(config);
+  if (!status.ok() || initialized_) {
+    return status;
+  }
+  return load_resources({}, {});
+}
+
+Status JiebaTokenizer::configure(const ailego::JsonObject &config) {
   reset();
 
   std::string user_dict_path =
@@ -84,10 +93,18 @@ Status JiebaTokenizer::init(const ailego::JsonObject &config) {
   }
 
   bool needs_dict = cut_mode_ != CutMode::kHmm;
-  bool needs_model = cut_mode_ != CutMode::kFull;
 
   std::string dict_dir = resolve_jieba_dict_dir(config);
+  if (dict_dir.empty() && (!needs_dict || user_dict_path.empty())) {
+    return Status::OK();
+  }
+  return load_resources(dict_dir, user_dict_path);
+}
 
+Status JiebaTokenizer::load_resources(const std::string &dict_dir,
+                                      const std::string &user_dict_path) {
+  bool needs_dict = cut_mode_ != CutMode::kHmm;
+  bool needs_model = cut_mode_ != CutMode::kFull;
   std::string dict_path = needs_dict ? dict_dir + "/jieba.dict.utf8" : "";
   std::string model_path = needs_model ? dict_dir + "/hmm_model.utf8" : "";
 
@@ -116,16 +133,22 @@ Status JiebaTokenizer::init(const ailego::JsonObject &config) {
 
   try {
     if (needs_dict) {
-      if (dict_dir.empty()) {
+      if (dict_dir.empty() && user_dict_path.empty()) {
+        auto trie = get_embedded_jieba_trie();
+        if (!trie) {
+          return trie.error();
+        }
+        dict_trie_ = *trie;
+      } else if (dict_dir.empty()) {
         auto dict = get_embedded_jieba_dict();
         if (!dict) {
           return dict.error();
         }
         dict_trie_ =
-            std::make_unique<cppjieba::DictTrie>(**dict, user_dict_path);
+            std::make_shared<const cppjieba::DictTrie>(**dict, user_dict_path);
       } else {
-        dict_trie_ =
-            std::make_unique<cppjieba::DictTrie>(dict_path, user_dict_path);
+        dict_trie_ = std::make_shared<const cppjieba::DictTrie>(dict_path,
+                                                                user_dict_path);
       }
     }
     if (needs_model) {
@@ -163,8 +186,7 @@ Status JiebaTokenizer::init(const ailego::JsonObject &config) {
   }
 
   initialized_ = true;
-  LOG_INFO("JiebaTokenizer init success. dict_dir[%s] cut_mode[%s]",
-           dict_dir.c_str(), mode_str.c_str());
+  LOG_INFO("JiebaTokenizer init success. dict_dir[%s]", dict_dir.c_str());
   return Status::OK();
 }
 
@@ -178,6 +200,29 @@ void JiebaTokenizer::reset() {
   dict_trie_.reset();
   hmm_model_.reset();
   initialized_ = false;
+}
+
+static bool is_whitespace_only(const std::string &word) {
+  const auto *it = reinterpret_cast<const utf8proc_uint8_t *>(word.data());
+  const auto *end = it + word.size();
+  while (it < end) {
+    utf8proc_int32_t cp;
+    const auto bytes = utf8proc_iterate(it, end - it, &cp);
+    if (bytes <= 0) {
+      return false;
+    }
+    // Unicode White_Space consists of separators plus TAB..CR and NEL.
+    const auto category = utf8proc_category(cp);
+    const bool separator = category == UTF8PROC_CATEGORY_ZS ||
+                           category == UTF8PROC_CATEGORY_ZL ||
+                           category == UTF8PROC_CATEGORY_ZP;
+    const bool whitespace_control = (cp >= '\t' && cp <= '\r') || cp == 0x85;
+    if (!separator && !whitespace_control) {
+      return false;
+    }
+    it += bytes;
+  }
+  return true;
 }
 
 std::vector<Token> JiebaTokenizer::tokenize(const std::string &text) const {
@@ -208,7 +253,7 @@ std::vector<Token> JiebaTokenizer::tokenize(const std::string &text) const {
   // which breaks PhraseDocIterator's strict anchor+1 adjacency check.
   uint32_t seq = 0;
   for (const auto &word : words) {
-    if (word.word.empty()) {
+    if (is_whitespace_only(word.word)) {
       continue;
     }
     Token token;

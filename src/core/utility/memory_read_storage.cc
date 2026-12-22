@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include <algorithm>
 #include <cerrno>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
@@ -69,12 +70,10 @@ class MemoryReadStorage : public IndexStorage {
 
     //! Fetch data from segment (with own buffer)
     size_t fetch(size_t offset, void *buf, size_t len) const override {
-      if (ailego_unlikely(offset + len > region_size_)) {
-        if (offset > region_size_) {
-          offset = region_size_;
-        }
-        len = region_size_ - offset;
+      if (ailego_unlikely(offset >= region_size_ || len == 0)) {
+        return 0;
       }
+      len = std::min(len, region_size_ - offset);
       return block_->fetch(data_offset_ + offset, buf, len);
     }
 
@@ -160,7 +159,7 @@ class MemoryReadStorage : public IndexStorage {
   }
 
   //! Load a index file into container
-  int open(const std::string &path, bool) override {
+  int open(const std::string &path, bool) override try {
     rope_ = IndexMemory::Instance()->open(path);
     if (!rope_) {
       LOG_ERROR("Failed to open memory rope %s", path.c_str());
@@ -183,6 +182,9 @@ class MemoryReadStorage : public IndexStorage {
     segments_ = std::move(*unpacker.mutable_segments());
     magic_ = unpacker.magic();
     return 0;
+  } catch (const std::bad_alloc &) {
+    close();
+    return IndexError_NoMemory;
   }
 
   //! Unload all indexes
@@ -229,7 +231,7 @@ class MemoryReadStorage : public IndexStorage {
  private:
   bool checksum_validation_{false};
   uint32_t magic_{0};
-  std::map<std::string, IndexUnpacker::SegmentMeta> segments_{};
+  IndexUnpacker::SegmentMap segments_{};
   IndexMemory::Rope::Pointer rope_{};
 };
 

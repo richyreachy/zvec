@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "python_param.h"
+#include <limits>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <zvec/db/index_params.h>
@@ -307,8 +308,8 @@ Attributes:
     tokenizer_name (str): Name of the tokenizer (one of "standard", "ngram",
         "jieba", "whitespace").
         Default is "standard".
-    filters (list[str]): List of token filter names applied after tokenization.
-        Supported values include "lowercase", "ascii_folding", and "stemmer".
+    filters (list[str]): List of token filter names applied in order after tokenization.
+        Supported filters are "code", "lowercase", "ascii_folding", and "stemmer".
         Default is ["lowercase"].
     extra_params (str): Additional tokenizer/filter parameters as an empty
         string or JSON object string. Supported keys are grouped by component:
@@ -364,8 +365,8 @@ Constructs an FtsIndexParam instance.
 
 Args:
     tokenizer_name (str, optional): Tokenizer name. Defaults to "standard".
-    filters (list[str], optional): Token filter names. Supports "lowercase",
-        "ascii_folding", and "stemmer". Defaults to ["lowercase"].
+    filters (list[str], optional): Token filter names. Supports "code",
+        "lowercase", "ascii_folding", and "stemmer". Defaults to ["lowercase"].
     extra_params (str, optional): Extra tokenizer/filter parameters as an empty
         string or JSON object string. Supported keys:
         Tokenizers:
@@ -2174,6 +2175,18 @@ Args:
           }));
 }
 
+static uint32_t parse_wal_sync_interval(py::handle value) {
+  if (py::isinstance<py::bool_>(value) || !py::isinstance<py::int_>(value)) {
+    throw py::type_error("wal_sync_interval_ms must be an integer");
+  }
+  try {
+    return value.cast<uint32_t>();
+  } catch (const py::cast_error &) {
+    throw py::value_error("wal_sync_interval_ms must be between 0 and " +
+                          std::to_string(std::numeric_limits<uint32_t>::max()));
+  }
+}
+
 void ZVecPyParams::bind_options(py::module_ &m) {  // binding collection options
   py::class_<CollectionOptions>(m, "CollectionOption", R"pbdoc(
 Options for opening or creating a collection.
@@ -2183,14 +2196,23 @@ Attributes:
         Default is False.
     enable_mmap (bool): Whether to use memory-mapped I/O for data files.
         Default is True.
+    wal_sync_interval_ms (int): Periodic WAL fsync interval in milliseconds.
+        Zero disables periodic fsync. Positive values enable it. Ignored when
+        read_only=True. Default is 1000 (1 second).
 
 Examples:
     >>> opt = CollectionOption(read_only=True, enable_mmap=False)
     >>> print(opt.read_only)
     True
 )pbdoc")
-      .def(py::init<bool, bool>(), py::arg("read_only") = false,
-           py::arg("enable_mmap") = true,
+      .def(py::init([](bool read_only, bool enable_mmap,
+                       py::object wal_sync_interval_ms) {
+             return CollectionOptions(
+                 read_only, enable_mmap, DEFAULT_MAX_BUFFER_SIZE,
+                 parse_wal_sync_interval(wal_sync_interval_ms));
+           }),
+           py::arg("read_only") = false, py::arg("enable_mmap") = true,
+           py::arg("wal_sync_interval_ms") = DEFAULT_WAL_SYNC_INTERVAL_MS,
            R"pbdoc(
 Constructs a CollectionOption instance.
 
@@ -2199,6 +2221,8 @@ Args:
         Defaults to False.
     enable_mmap (bool, optional): Enable memory-mapped I/O.
         Defaults to True.
+    wal_sync_interval_ms (int, optional): Periodic WAL fsync interval in
+        milliseconds. 0 disables periodic fsync. Defaults to 1000.
 )pbdoc")
       .def_property_readonly(
           "enable_mmap",
@@ -2206,26 +2230,37 @@ Args:
       .def_property_readonly(
           "read_only",
           [](const CollectionOptions &self) { return self.read_only_; })
+      .def_property_readonly("wal_sync_interval_ms",
+                             [](const CollectionOptions &self) {
+                               return self.wal_sync_interval_ms_;
+                             })
       .def("__repr__",
            [](const CollectionOptions &self) -> std::string {
              return "{"
                     "\"enable_mmap\":" +
                     std::to_string(self.enable_mmap_) +
-                    ", \"read_only\":" + std::to_string(self.read_only_) + "}";
+                    ", \"read_only\":" + std::to_string(self.read_only_) +
+                    ", \"wal_sync_interval_ms\":" +
+                    std::to_string(self.wal_sync_interval_ms_) + "}";
            })
       .def(py::pickle(
           [](const CollectionOptions &self) {
             return py::make_tuple(self.read_only_, self.enable_mmap_,
-                                  self.max_buffer_size_);
+                                  self.max_buffer_size_,
+                                  self.wal_sync_interval_ms_);
           },
           [](py::tuple t) {
-            if (t.size() != 3)
+            if (t.size() != 3 && t.size() != 4) {
               throw std::runtime_error(
                   "Invalid pickle data for CollectionOptions");
+            }
             CollectionOptions obj{};
             obj.read_only_ = t[0].cast<bool>();
             obj.enable_mmap_ = t[1].cast<bool>();
             obj.max_buffer_size_ = t[2].cast<uint32_t>();
+            if (t.size() == 4) {
+              obj.wal_sync_interval_ms_ = parse_wal_sync_interval(t[3]);
+            }
             return obj;
           }));
 
@@ -2258,6 +2293,10 @@ Examples:
           "max_buffer_size",
           [](const SegmentOptions &self) { return self.max_buffer_size_; },
           "int: Maximum buffer size in bytes (internal use).")
+      .def_property_readonly(
+          "wal_sync_interval_ms",
+          [](const SegmentOptions &self) { return self.wal_sync_interval_ms_; },
+          "int: WAL sync interval inherited from the collection.")
       .def("__repr__",
            [](const SegmentOptions &self) -> std::string {
              return "{"
@@ -2265,21 +2304,28 @@ Examples:
                     std::to_string(self.enable_mmap_) +
                     ", \"read_only\":" + std::to_string(self.read_only_) +
                     ", \"max_buffer_size\":" +
-                    std::to_string(self.max_buffer_size_) + "}";
+                    std::to_string(self.max_buffer_size_) +
+                    ", \"wal_sync_interval_ms\":" +
+                    std::to_string(self.wal_sync_interval_ms_) + "}";
            })
       .def(py::pickle(
           [](const SegmentOptions &self) {
             return py::make_tuple(self.read_only_, self.enable_mmap_,
-                                  self.max_buffer_size_);
+                                  self.max_buffer_size_,
+                                  self.wal_sync_interval_ms_);
           },
           [](py::tuple t) {
-            if (t.size() != 3)
+            if (t.size() != 3 && t.size() != 4) {
               throw std::runtime_error(
                   "Invalid pickle data for SegmentOptions");
+            }
             SegmentOptions obj{};
             obj.read_only_ = t[0].cast<bool>();
             obj.enable_mmap_ = t[1].cast<bool>();
             obj.max_buffer_size_ = t[2].cast<uint32_t>();
+            if (t.size() == 4) {
+              obj.wal_sync_interval_ms_ = parse_wal_sync_interval(t[3]);
+            }
             return obj;
           }));
 

@@ -155,7 +155,9 @@ Status MemForwardStore::insert(const Doc &doc) {
 }
 
 arrow::Result<RecordBatchPtr> MemForwardStore::convert_to_record_batch() {
-  auto rb_builder = create_builder();
+  ARROW_ASSIGN_OR_RAISE(RecordBatchBuilderPtr rb_builder,
+                        arrow::RecordBatchBuilder::Make(
+                            physic_schema_, arrow::default_memory_pool()));
   ARROW_RETURN_NOT_OK(convert_to_builder(rb_builder));
   ARROW_ASSIGN_OR_RAISE(auto batch, rb_builder->Flush(false));
   return batch;
@@ -225,44 +227,32 @@ bool MemForwardStore::locate_single_source(const std::vector<int> &indices,
 arrow::Result<TablePtr> MemForwardStore::apply_row_and_column_selection(
     const TablePtr &table, const std::vector<int> &indices,
     const std::vector<std::string> &columns) {
-  std::shared_ptr<arrow::Table> filtered_table = table;
-  if (!indices.empty()) {
-    // Filter rows by indices if provided
-    std::shared_ptr<arrow::Array> index_array;
-    arrow::Int32Builder builder;
-    ARROW_RETURN_NOT_OK(builder.AppendValues(indices));
-    ARROW_RETURN_NOT_OK(builder.Finish(&index_array));
-
-    arrow::Datum input_datum(table);
-    arrow::Datum index_datum(index_array);
-
-    arrow::compute::ExecContext ctx;
-    arrow::Datum result_datum;
-    ARROW_ASSIGN_OR_RAISE(
-        result_datum,
-        arrow::compute::Take(input_datum, index_datum,
-                             arrow::compute::TakeOptions::Defaults(), &ctx));
-    filtered_table = result_datum.table();
+  // Take may concatenate chunks. Project first so it only copies requested
+  // columns while the query holds the collection read lock.
+  TablePtr selected_table = table;
+  std::vector<int> column_indices;
+  for (const auto &column_name : columns) {
+    if (column_name == LOCAL_ROW_ID) continue;
+    int index = table->schema()->GetFieldIndex(column_name);
+    if (index == -1) {
+      return arrow::Status::Invalid("Missing or ambiguous column '",
+                                    column_name, "' in forward store table");
+    }
+    column_indices.push_back(index);
+  }
+  if (!column_indices.empty()) {
+    ARROW_ASSIGN_OR_RAISE(selected_table, table->SelectColumns(column_indices));
+  }
+  if (indices.empty()) {
+    return selected_table;
   }
 
-  std::shared_ptr<arrow::Table> selected_table = filtered_table;
-  if (!columns.empty()) {
-    // Select only specified columns
-    std::vector<int> column_indices;
-    for (const auto &column_name : columns) {
-      if (column_name == LOCAL_ROW_ID) continue;
-      int index = filtered_table->schema()->GetFieldIndex(column_name);
-      if (index != -1) {
-        column_indices.push_back(index);
-      }
-    }
-
-    if (!column_indices.empty()) {
-      ARROW_ASSIGN_OR_RAISE(selected_table,
-                            filtered_table->SelectColumns(column_indices));
-    }
-  }
-  return selected_table;
+  arrow::Int32Builder builder;
+  ARROW_RETURN_NOT_OK(builder.AppendValues(indices));
+  ARROW_ASSIGN_OR_RAISE(auto index_array, builder.Finish());
+  ARROW_ASSIGN_OR_RAISE(auto result,
+                        arrow::compute::Take(selected_table, index_array));
+  return result.table();
 }
 
 arrow::Result<TablePtr> MemForwardStore::convert_to_table(
@@ -302,7 +292,8 @@ Status MemForwardStore::flush() {
 }
 
 Status MemForwardStore::flush_locked() {
-  if (cache_.empty() && batches_.empty()) {
+  if (cache_.empty() &&
+      (batches_.empty() || flushed_batches_ == batches_.size())) {
     return Status::OK();
   }
 
@@ -397,21 +388,28 @@ Status MemForwardStore::flush_locked() {
   return Status::OK();
 }
 
-Status MemForwardStore::close() {
+Status MemForwardStore::close(bool keep_batches) {
   // Exclusive: flush_locked() and the clears below rewrite cache_/batches_.
   std::lock_guard lock(cache_mtx_);
   if (!cache_.empty() || !batches_.empty()) {
-    flush_locked();
+    auto status = flush_locked();
+    if (!status.ok()) {
+      return status;
+    }
   }
   if (writer_) {
     auto status = writer_->close();
     if (!status.ok()) {
       LOG_WARN("failed to close writer: %s", status.ToString().c_str());
+      return Status::InternalError("failed to close forward writer: ",
+                                   status.ToString());
     }
     writer_.reset();
   }
-  batches_.clear();
-  cache_.clear();
+  if (!keep_batches) {
+    batches_.clear();
+    cache_.clear();
+  }
   return Status::OK();
 }
 
@@ -564,9 +562,12 @@ RecordBatchReaderPtr MemForwardStore::scan(
 
   auto result = convert_to_table(columns, {});
   if (!result.ok()) {
-    LOG_ERROR("failed to convert to table: %s",
-              result.status().ToString().c_str());
-    return nullptr;
+    // A null reader would silently drop the in-memory block from the scan.
+    auto schema = arrow::schema(SelectFields(physic_schema_, columns));
+    return arrow::RecordBatchReader::MakeFromIterator(
+               arrow::MakeErrorIterator<RecordBatchPtr>(result.status()),
+               std::move(schema))
+        .ValueOrDie();
   }
 
   return std::make_shared<arrow::TableBatchReader>(result.ValueOrDie());

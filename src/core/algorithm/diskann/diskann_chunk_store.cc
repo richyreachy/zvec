@@ -102,7 +102,7 @@ int DiskAnnChunkStore::allocate(const std::string &name, size_t bytes,
   const size_t mask = page_size_ - 1;
   if (bytes > std::numeric_limits<size_t>::max() - mask)
     return IndexError_IndexFull;
-  const size_t capacity = (bytes + mask) & ~mask;
+  const size_t capacity = align_size(bytes);
   const auto used = stats_.index_size();
   if (used >= limit_ || capacity >= limit_ - used) return IndexError_IndexFull;
   int ret = storage_->append(name, capacity);

@@ -102,6 +102,32 @@ TEST(PqInt8Quantizer, InitInvalidParams) {
   EXPECT_NE(0, q2->init(meta, params));
 }
 
+TEST(PqQuantizer, PublicScoresAndThresholds) {
+  for (const char *name :
+       {"PqInt4Quantizer", "PqInt8Quantizer", "PqFastQuantizer"}) {
+    for (const char *metric : {"SquaredEuclidean", "InnerProduct", "Cosine"}) {
+      SCOPED_TRACE(std::string(name) + "/" + metric);
+      auto quantizer = IndexFactory::CreateQuantizer(name);
+      ASSERT_NE(nullptr, quantizer);
+      IndexMeta meta;
+      meta.set_meta(IndexMeta::DataType::DT_FP32, 16);
+      meta.set_metric(metric, 0, Params());
+      Params params;
+      params.set("num_chunk", uint32_t{4});
+      ASSERT_EQ(0, quantizer->init(meta, params));
+      const bool inner_product = std::string(metric) == "InnerProduct";
+      ASSERT_EQ(inner_product, quantizer->support_score_normalization());
+      if (inner_product) {
+        float score = -3.25f;
+        quantizer->normalize_score(&score);
+        EXPECT_FLOAT_EQ(3.25f, score);
+        quantizer->denormalize_score(&score);
+        EXPECT_FLOAT_EQ(-3.25f, score);
+      }
+    }
+  }
+}
+
 TEST(PqInt8Quantizer, TrainAndEncode) {
   const size_t DIM = 16;
   const size_t NSQ = 4;
@@ -1841,6 +1867,13 @@ TEST(PqInt8Quantizer, ReplacingCodebookInvalidatesSdcTable) {
       a.data(), IndexQueryMeta(IndexMeta::DT_FP32, kDim));
   ASSERT_TRUE(distance.valid());
   EXPECT_FLOAT_EQ(0.0F, distance(b.data()));
+  // Replace the imported book with a different, non-uniform one. The old
+  // handle must keep the zero book alive independently of the quantizer.
+  codebook.back() = 2.0f;
+  ASSERT_EQ(0, quantizer->import_codebook(codebook.data(),
+                                          codebook.size() * sizeof(float)));
+  EXPECT_FLOAT_EQ(4.0f, quantizer->calc_distance_dp_dp(a.data(), b.data()));
+  EXPECT_FLOAT_EQ(0.0f, distance(b.data()));
 }
 
 // Exercise build-time SDC and search-time ADC through DistanceImpl. Five

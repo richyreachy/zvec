@@ -25,6 +25,34 @@
 namespace zvec {
 namespace ailego {
 
+// Owns a private sibling directory so an incomplete create never appears at
+// its requested name. Publication must fail if another owner won that name.
+class ZVEC_AILEGO_API StagedPath {
+ public:
+  StagedPath() = default;
+  StagedPath(const StagedPath &) = delete;
+  StagedPath &operator=(const StagedPath &) = delete;
+  ~StagedPath();
+
+  // Reports native publish() support. prepare() can also stage a hard link.
+  static bool supported();
+  bool prepare(const std::string &destination);
+  bool publish();
+
+  const std::string &path() const {
+    return path_;
+  }
+
+ private:
+  std::string destination_;
+  std::string directory_;
+  std::string path_;
+#if defined(_WIN32) || defined(_WIN64)
+  std::wstring native_directory_;
+  std::wstring native_path_;
+#endif
+};
+
 /*! File Helper Module
  */
 struct ZVEC_AILEGO_API FileHelper {
@@ -57,6 +85,10 @@ struct ZVEC_AILEGO_API FileHelper {
 
   //! Change the name or location of a file
   static bool RenameFile(const char *oldpath, const char *newpath);
+
+  //! Atomically move a prepared path without replacing an existing name.
+  static bool RenameNoReplace(const std::string &source,
+                              const std::string &destination);
 
   //! Make directories' path
   static bool MakePath(const char *path);

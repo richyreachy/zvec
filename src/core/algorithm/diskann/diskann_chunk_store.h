@@ -29,6 +29,10 @@ class DiskAnnChunkStore final : public VamanaChunkStore {
   int open(IndexStorage::Pointer storage, uint32_t &chunk_size, bool) override;
   int flush(uint64_t checkpoint) override;
   int close() override;
+  size_t align_size(size_t size) const override {
+    const size_t mask = page_size_ - 1;
+    return (size + mask) & ~mask;
+  }
   IndexStorage::Pointer storage() const override {
     return storage_;
   }

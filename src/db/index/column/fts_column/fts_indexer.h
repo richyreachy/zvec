@@ -25,6 +25,8 @@
 
 namespace zvec {
 
+class Doc;
+
 // Manages the per-segment FTS RocksDB instance and all FtsColumnIndexers.
 // Analogous to InvertedIndexer for scalar invert indexes.
 class FtsIndexer {
@@ -59,6 +61,9 @@ class FtsIndexer {
   // Remove a field's CFs and stat keys from the RocksDB.
   Status remove_field_indexer(const std::string &field_name);
 
+  // Resolve the pipelines this document needs before its write becomes durable.
+  Status prepare_write(const Doc &doc) const;
+
   // Insert a document's text into a specific field's indexer.
   Status insert(const std::string &field_name, uint32_t seg_doc_id,
                 const std::string &text);
@@ -81,6 +86,10 @@ class FtsIndexer {
     return indexers_.find(field_name) != indexers_.end();
   }
 
+  bool has_sealed_field() const {
+    return has_sealed_field_;
+  }
+
  private:
   friend class FtsSealRetryTest;
 
@@ -90,6 +99,7 @@ class FtsIndexer {
   std::string working_dir_;
   std::shared_ptr<RocksdbContext> fts_ctx_;
   std::unordered_map<std::string, fts::FtsColumnIndexerPtr> indexers_;
+  bool has_sealed_field_{false};
 };
 
 }  // namespace zvec

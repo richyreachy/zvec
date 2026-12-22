@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
 #include <functional>
 #include <limits>
 #include <utility>
@@ -91,6 +92,9 @@ class Heap : private TBase {
     return TBase::empty();
   }
 
+  //! Tag to construct a bounded heap without up-front capacity reservation
+  struct OnDemandTag {};
+
   //! Constructor
   Heap() : TBase(), limit_(std::numeric_limits<size_t>::max()), compare_() {}
 
@@ -101,6 +105,17 @@ class Heap : private TBase {
         limit_(std::max<size_t>(max, 1u)),
         compare_(std::forward<Args>(args)...) {
     TBase::reserve(limit_);
+  }
+
+  //! Constructor (bounded, allocating on demand)
+  template <typename... Args>
+  Heap(OnDemandTag, size_t max, Args &&...args)
+      : TBase(),
+        limit_(std::max<size_t>(max, 1u)),
+        compare_(std::forward<Args>(args)...) {
+    if (max && limit_ <= 16) {
+      TBase::reserve(limit_);
+    }
   }
 
   //! Constructor
@@ -213,6 +228,15 @@ class Heap : private TBase {
   void limit(size_t max) {
     limit_ = std::max<size_t>(max, 1u);
     TBase::reserve(limit_);
+  }
+
+  //! Set the logical limit on an empty heap; allocate only as items arrive.
+  void limit_on_demand(size_t max) {
+    assert(TBase::empty());
+    limit_ = std::max<size_t>(max, 1u);
+    // Small limits still allocate once up front: growing from empty
+    // reallocates on almost every push, which dominates dense batch scans.
+    if (max && limit_ <= 16) TBase::reserve(limit_);
   }
 
   //! Unlimit the size of heap

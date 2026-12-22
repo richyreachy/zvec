@@ -556,9 +556,9 @@ void RabitQuantizer::quantize_query(const void *input, void *output) const {
   float *vl = reinterpret_cast<float *>(p + sizeof(float));
   *vl = query_obj.vl();
   float *k1xsumq = reinterpret_cast<float *>(p + 2 * sizeof(float));
-  *k1xsumq = query_obj.k1xsumq();
+  *k1xsumq = query_obj.g_k1xsumq();
   float *kbxsumq = reinterpret_cast<float *>(p + 3 * sizeof(float));
-  *kbxsumq = query_obj.kbxsumq();
+  *kbxsumq = query_obj.g_kbxsumq();
   p += 4 * sizeof(float);
 
   // 5. Compute q_to_centroids

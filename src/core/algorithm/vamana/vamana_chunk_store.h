@@ -32,6 +32,7 @@ class VamanaChunkStore {
                    bool check_crc) = 0;
   virtual int flush(uint64_t checkpoint) = 0;
   virtual int close() = 0;
+  virtual size_t align_size(size_t size) const = 0;
   virtual IndexStorage::Pointer storage() const = 0;
   virtual void set_max_chunks_size(size_t size) = 0;
   virtual Chunk::Pointer get_chunk(Kind kind, uint64_t seq) const = 0;

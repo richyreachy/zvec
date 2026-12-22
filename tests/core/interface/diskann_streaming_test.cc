@@ -280,7 +280,7 @@ TEST(DiskAnnStreaming, InsertSearchReopenAndAppend) {
         EXPECT_EQ(101U, index->get_doc_count());
         ASSERT_EQ(0, index->flush());
         ASSERT_EQ(0, index->close());
-        index = IndexFactory::CreateAndInitIndex(*options);
+        // Reuse the closed instance to exercise the new open session.
         ASSERT_EQ(0, index->open(path, {storage, false}));
         expect_nearest(*index, 907);
         ASSERT_EQ(0, add(*index, 999));

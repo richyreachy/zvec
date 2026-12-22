@@ -31,6 +31,9 @@ class DefaultVamanaChunks final : public VamanaChunkStore {
   int close() override {
     return broker_.close();
   }
+  size_t align_size(size_t size) const override {
+    return broker_.align_size(size);
+  }
   IndexStorage::Pointer storage() const override {
     return broker_.storage();
   }

@@ -28,7 +28,11 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/interface/index_factory.h>
 #include "algorithm/cluster/vector_mean.h"
+#include "turbo/quantizer/common/pq_training.h"
+#include "utility/budgeted_input_policy.h"
+#include "utility/ordinal_access_holder.h"
 #include "utility/owned_vector_holder.h"
+#include "utility/pq_scratch.h"
 #include "utility/prefix_index_holder.h"
 #include "utility/stable_vector_holder.h"
 #include "diskann_context.h"
@@ -265,8 +269,8 @@ int DiskAnnBuilder::calculate_entry_point() {
         const auto *vector = static_cast<const Value *>(entity_.get_vector(id));
         double distance = 0;
         for (size_t d = 0; d < dimension; ++d) {
-          const double delta = static_cast<double>(centroid[d]) -
-                               static_cast<double>(vector[d]);
+          const double delta =
+              static_cast<double>(centroid[d]) - static_cast<double>(vector[d]);
           distance += delta * delta;
         }
         if (distance < best) {
@@ -429,27 +433,38 @@ int DiskAnnBuilder::train_quantized_data(IndexThreads::Pointer threads) {
       1, std::min<size_t>(build_thread_count_, threads->count())));
   qp.set("thread_count", pq_thread_count);
   qp.set("use_zero_mean", false);
-  // Graph construction uses raw vectors; encoding and ADC search do not need
-  // the num_chunk * 256 * 256 SDC table.
-  qp.set("precompute_sdc", false);
-  int ret = quantizer_->init(build_meta_, qp);
-  if (ret != 0) {
-    LOG_ERROR("PqInt8Quantizer init failed, ret=%d", ret);
-    return ret;
-  }
-
   // Keep the legacy prefix and sample order without materializing a second
   // training holder. The quantizer copies only its selected training rows.
   IndexHolder::Pointer training_holder = std::make_shared<PrefixIndexHolder>(
       holder_, max_train_sample_count_, build_meta_);
-  ret = quantizer_->train(std::move(training_holder));
+  const auto budget = ShouldBudgetWorkspace(holder_.get())
+                          ? ailego::AllocationBudget::kWorkspace
+                          : ailego::AllocationBudget::kHeap;
+  quantizer_->set_memory_policy(budget);
+  int ret = quantizer_->configure(build_meta_, qp);
+  if (ret == 0)
+    ret = turbo::PqTraining::TrainForBuild(
+        *quantizer_, std::move(training_holder), pq_thread_count, budget,
+        CreatePqScratch);
   if (ret != 0) {
     LOG_ERROR("PqInt8Quantizer train failed, ret=%d", ret);
     return ret;
   }
 
-  std::string &quantizer_meta_buffer = entity_.pq_quantizer_meta_buffer();
-  ret = quantizer_->serialize(&quantizer_meta_buffer);
+  auto &quantizer_meta_buffer = entity_.pq_quantizer_meta_buffer();
+  try {
+    ailego::ConditionalBudgetedString serialized{
+        ailego::ConditionalBudgetedAllocator<char>(
+            quantizer_->memory_policy())};
+    serialized.reserve(quantizer_->serialized_size());
+    ret = quantizer_->serialize_to([&](const void *data, size_t n) {
+      serialized.append(static_cast<const char *>(data), n);
+      return 0;
+    });
+    if (ret == 0) quantizer_meta_buffer.swap(serialized);
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
   if (ret != 0) {
     LOG_ERROR("PqInt8Quantizer serialize failed, ret=%d", ret);
     return ret;
@@ -480,10 +495,11 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
   auto &codes = entity_.block_compressed_data();
   codes.resize(num_vecs * pq_chunk_num_);
 
-  auto iter = holder_->create_iterator();
-  if (!iter) {
-    LOG_ERROR("Create iterator for holder failed");
-    return IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (const int iter_ret = CreateHolderIterator(holder_.get(), &iter);
+      iter_ret != 0) {
+    LOG_ERROR("Create iterator for holder failed, ret=%d", iter_ret);
+    return iter_ret;
   }
 
   const size_t elem_size = build_meta_.element_size();
@@ -500,9 +516,11 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
     for (; cur < batch_size && id + cur < num_vecs && iter->is_valid();
          iter->next(), ++cur) {
       // The quantizer widens FP16 input internally — pass raw data directly.
+      const uint64_t key = iter->key();
       const void *data = iter->data();
+      if (int status = iter->status(); status != 0) return status;
       if (!data) return IndexError_ReadData;
-      if (iter->key() != entity_.get_key(id + cur)) return IndexError_Mismatch;
+      if (key != entity_.get_key(id + cur)) return IndexError_Mismatch;
       std::memcpy(block.data() + cur * elem_size, data, elem_size);
     }
     if (cur == 0) {
@@ -535,7 +553,9 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
     id += cur;
   }
 
-  if (id != num_vecs || iter->is_valid()) {
+  const bool has_more = id == num_vecs && iter->is_valid();
+  if (int status = iter->status(); status != 0) return status;
+  if (id != num_vecs || has_more) {
     LOG_ERROR("PQ generate: iterated %zu vectors, expected %zu", id, num_vecs);
     return IndexError_Runtime;
   }
@@ -791,7 +811,7 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
         holder->count(), holder->count() * raw_meta_.element_size());
   } else if (ret == IndexError_NotImplemented) {
     OwnedVectorHolder::Pointer owned;
-    ret = OwnedVectorHolder::CopyFrom(holder, &owned);
+    ret = OwnedVectorHolder::CopyFrom(holder, &owned, /*budget_policy=*/false);
     if (ret != 0) return ret;
     ret = owned->retain_stable_data(&lifetime);
     if (ret != 0) return ret;
@@ -802,10 +822,11 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
     return ret;
   }
   if (!lifetime) return IndexError_Runtime;
-  auto iter = graph_holder->create_iterator();
-  if (!iter) {
-    LOG_ERROR("Create iterator for holder failed");
-    return IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (const int iter_ret = CreateHolderIterator(graph_holder.get(), &iter);
+      iter_ret != 0) {
+    LOG_ERROR("Create iterator for holder failed, ret=%d", iter_ret);
+    return iter_ret;
   }
   ret = entity_.reserve_space(holder->count(), std::move(lifetime));
   if (ret != 0) return ret;
