@@ -18,6 +18,7 @@
 #include <limits>
 #include <random>
 #include <vector>
+#include <ailego/internal/cpu_features.h>
 #include <gtest/gtest.h>
 #include <turbo/quantized_graph/quantized_graph_distance.h>
 #include <turbo/quantized_graph/quantized_graph_kernels.h>
@@ -125,6 +126,19 @@ TEST(QuantizedGraphKernels, WideDotMatchesReferenceIncludingTails) {
   }
 }
 
+TEST(QuantizedGraphKernels, ScanWithoutAvx512LeavesOutputUntouched) {
+  if (ailego::internal::CpuFeatures::static_flags_.AVX512F) GTEST_SKIP();
+
+  constexpr size_t n = 128;
+  std::array<uint8_t, n * 4> codes{}, lut{};
+  std::array<float, 32> add{}, scale{}, distances;
+  distances.fill(-1.f);
+  EXPECT_FALSE(quantized_graph_scan(codes.data(), lut.data(), n, add.data(),
+                                    scale.data(), 0, 1, 0, 0,
+                                    distances.data()));
+  for (float distance : distances) EXPECT_EQ(-1.f, distance);
+}
+
 #if RABITQ_SUPPORTED
 TEST(QuantizedGraphKernels, ScanSpecializationsMatchIndependentAccumulator) {
   std::mt19937 random(261116);
@@ -147,7 +161,9 @@ TEST(QuantizedGraphKernels, ScanSpecializationsMatchIndependentAccumulator) {
                                       sums.data(), n);
       for (size_t j = 0; j < sums.size(); ++j) {
         EXPECT_EQ(float(sums[j]), actual[j]);
-        if (trial == 0) EXPECT_EQ(int32_t(n / 4 * 255), sums[j]);
+        if (trial == 0) {
+          EXPECT_EQ(int32_t(n / 4 * 255), sums[j]);
+        }
         add[j] = value(random);
         scale[j] = value(random);
       }
