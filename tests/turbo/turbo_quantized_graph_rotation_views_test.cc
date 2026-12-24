@@ -20,7 +20,9 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <turbo/preprocessor/quantized_graph_rotator/quantized_graph_rotator.h>
+#include <turbo/quantized_graph/quantized_graph_kernels.h>
 #include <turbo/quantizer/quantized_graph_quantizer/quantized_graph_quantizer.h>
+#include "algorithm/quantized_graph/quantized_graph_integer_router.h"
 #include "algorithm/quantized_graph/quantized_graph_router_builder.h"
 
 namespace zvec::turbo {
@@ -84,6 +86,59 @@ TEST(QuantizedGraphRotatorViews, RejectsInvalidShape) {
 }
 
 #if RABITQ_SUPPORTED
+TEST(QuantizedGraphRotatorViews,
+     RouterLoadValidatesMeanTransformAndGraphTogether) {
+  if (!quantized_graph_search_supported()) GTEST_SKIP();
+  using Builder = core::QuantizedGraphRouterBuilder;
+  struct Graph {
+    bool valid(uint32_t id) const {
+      return id == 0;
+    }
+  } graph;
+  Builder::Model model;
+  model.docs = 1;
+  model.mean.assign(100, 0.f);
+  model.mean[0] = 1.f;
+  model.projected = 32;
+  model.groups.resize(1);
+  model.groups[0].count = 1;
+  model.groups[0].centers[0] = model.mean;
+  model.groups[0].targets[0] = -1;
+  std::ostringstream out(std::ios::out | std::ios::binary);
+  ASSERT_EQ(0, model.write(out));
+  const auto bytes = out.str();
+  std::optional<QuantizedGraphBlockQuantizer> parsed;
+  ASSERT_EQ(0, QuantizedGraphBlockQuantizer::create(100, true, parsed));
+  auto &codec = *parsed;
+  core::QuantizedGraphIntegerRouter router;
+  const auto &mean = model.mean;
+  std::vector<float> rotated;
+  codec.transform(mean.data(), rotated);
+  ASSERT_TRUE(router.load_data(bytes, mean, graph, 1, &rotated, true));
+  core::QuantizedGraphIntegerRouter::Query query;
+  ASSERT_TRUE(router.prepare_projected(rotated.data(), query));
+  EXPECT_EQ(0u, router.choose(query, 1));
+
+  core::QuantizedGraphRouterReader reader{bytes};
+  core::QuantizedGraphRouterFormat format;
+  ASSERT_TRUE(format.read_bytes(reader));
+  // A valid-sized but inconsistent mean must not silently change routing.
+  auto inconsistent = bytes;
+  const float changed = .5f;
+  std::memcpy(inconsistent.data() + reader.offset, &changed, sizeof(changed));
+  EXPECT_FALSE(router.load_data(inconsistent, mean, graph, 1, &rotated, true));
+  EXPECT_TRUE(router.empty());
+  for (const auto &invalid : {bytes.substr(0, bytes.size() - 1), bytes + '\0'})
+    EXPECT_FALSE(router.load_data(invalid, mean, graph, 1, &rotated, true));
+  EXPECT_FALSE(router.load_data(bytes, mean, graph, 2, &rotated, true));
+  EXPECT_FALSE(router.load_data(bytes, mean, graph, 1, &rotated, false));
+  // A dangling leaf must be rejected even when its file checksum is valid.
+  model.groups[0].targets[0] = -2;
+  std::ostringstream bad(std::ios::out | std::ios::binary);
+  model.write(bad);
+  EXPECT_FALSE(router.load_data(bad.str(), mean, graph, 1, &rotated, true));
+}
+
 TEST(QuantizedGraphRotatorViews,
      RaBitQCodecMetadataIsSelfDescribingAndValidated) {
   const std::string legacy;

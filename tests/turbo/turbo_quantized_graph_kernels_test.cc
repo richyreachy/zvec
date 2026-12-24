@@ -18,6 +18,7 @@
 #include <limits>
 #include <random>
 #include <vector>
+#include <ailego/internal/cpu_features.h>
 #include <gtest/gtest.h>
 #include <turbo/quantized_graph/quantized_graph_distance.h>
 #include <turbo/quantized_graph/quantized_graph_kernels.h>
@@ -122,12 +123,22 @@ TEST(QuantizedGraphKernels, WideDotMatchesReferenceIncludingTails) {
   }
 }
 
+TEST(QuantizedGraphKernels, ScanWithoutAvx512LeavesOutputUntouched) {
+  if (ailego::internal::CpuFeatures::static_flags_.AVX512F) GTEST_SKIP();
+
+  constexpr size_t n = 128;
+  std::array<uint8_t, n * 4> codes{}, lut{};
+  std::array<float, 32> add{}, scale{}, distances;
+  distances.fill(-1.f);
+  EXPECT_FALSE(quantized_graph_scan(codes.data(), lut.data(), n, add.data(),
+                                    scale.data(), 0, 1, 0, 0,
+                                    distances.data()));
+  for (float distance : distances) EXPECT_EQ(-1.f, distance);
+}
+
 #if RABITQ_SUPPORTED
 TEST(QuantizedGraphKernels, FixedScanIntegerSumsAndUnalignedStorage) {
-  if (!__builtin_cpu_supports("avx512f") ||
-      !__builtin_cpu_supports("avx512bw") ||
-      !__builtin_cpu_supports("avx512dq"))
-    GTEST_SKIP();
+  if (!quantized_graph_search_supported()) GTEST_SKIP();
   std::mt19937 random(261109);
   std::array<float, 32> zero{}, one, expected, actual;
   one.fill(1);
@@ -151,10 +162,7 @@ TEST(QuantizedGraphKernels, FixedScanIntegerSumsAndUnalignedStorage) {
 }
 
 TEST(QuantizedGraphKernels, FixedScanScoresMatchScalarReference) {
-  if (!__builtin_cpu_supports("avx512f") ||
-      !__builtin_cpu_supports("avx512bw") ||
-      !__builtin_cpu_supports("avx512dq"))
-    GTEST_SKIP();
+  if (!quantized_graph_search_supported()) GTEST_SKIP();
   std::mt19937 random(261110);
   std::uniform_real_distribution<float> value(-10, 10);
   std::array<float, 32> zero{}, one, add, scale, sums, actual;
