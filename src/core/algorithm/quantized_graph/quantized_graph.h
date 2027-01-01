@@ -68,7 +68,7 @@ class QuantizedGraph {
 
   template <class Graph, class Reader>
   int load(const Graph &graph, size_t doc_cnt, Reader &read, size_t bytes,
-           const ailego::Params &page_params = {});
+           bool interleaved, const ailego::Params &page_params = {});
 
   size_t max_neighbors() const {
     return max_neighbors_;
@@ -193,6 +193,10 @@ class QuantizedGraph {
     const char *codes() const {
       return reinterpret_cast<const char *>(neighbors()) + neighbor_bytes;
     }
+
+    char *codes() {
+      return const_cast<char *>(std::as_const(*this).codes());
+    }
   };
 
   struct ArenaDeleter {
@@ -252,6 +256,8 @@ class QuantizedGraph {
   bool cosine_{false};
   size_t max_neighbors_{32};
   size_t neighbor_bytes_{0};
+  size_t batch_data_bytes_{0};
+  size_t low_rank_offset_{0};
   Codec codec_;
   QuantizedGraphIntegerRouter integer_router_;
 
@@ -278,10 +284,11 @@ QuantizedGraph<Codec>::QuantizedGraph(size_t dimension, Codec codec,
   max_neighbors_ =
       std::max(batch_size, max_neighbors - max_neighbors % batch_size);
   neighbor_bytes_ = (max_neighbors_ * sizeof(NodeId) + 63) & ~size_t{63};
-  const size_t code_bytes =
-      (max_neighbors_ / batch_size) * codec_.batch_bytes();
+  const size_t batches = max_neighbors_ / batch_size;
+  batch_data_bytes_ = codec_.batch_data_bytes();
+  low_rank_offset_ = batches * batch_data_bytes_;
   stride_ = (Block::kCenterOffset + stored_center_bytes_ + neighbor_bytes_ +
-             code_bytes + 63) &
+             low_rank_offset_ + batches * codec_.low_rank_bytes() + 63) &
             ~size_t{63};
 }
 
@@ -301,7 +308,6 @@ bool QuantizedGraph<Codec>::build_block(const Graph &entity, NodeId id,
                                         Scratch &scratch, int &error) const {
   const size_t dim = codec_.encoded_dim();
   constexpr size_t batch_size = Codec::kBatchSize;
-  const size_t batch_bytes = codec_.batch_bytes();
 
   error = SelectQuantizedGraphNeighbors(
       entity, id, static_cast<const float *>(center_ptr), dimension_,
@@ -309,8 +315,6 @@ bool QuantizedGraph<Codec>::build_block(const Graph &entity, NodeId id,
   if (error != 0) return false;
 
   const size_t neighbor_cnt = scratch.neighbors.size();
-  const size_t code_bytes =
-      ((neighbor_cnt + batch_size - 1) / batch_size) * batch_bytes;
   auto *block = new (slot) Block{};
   const auto *center = static_cast<const float *>(center_ptr);
   block->neighbor_cnt = static_cast<uint32_t>(neighbor_cnt);
@@ -351,10 +355,8 @@ bool QuantizedGraph<Codec>::build_block(const Graph &entity, NodeId id,
   std::copy(scratch.neighbors.begin(), scratch.neighbors.end(),
             const_cast<NodeId *>(block->neighbors()));
 
-  std::fill_n(const_cast<char *>(block->codes()), code_bytes, char{0});
-  if (neighbor_cnt == 0) {
-    return true;
-  }
+  char *codes = block->codes();
+  if (neighbor_cnt == 0) return true;
 
   const void *encoding_center = center_ptr;
   std::vector<float> reconstructed;
@@ -390,10 +392,11 @@ bool QuantizedGraph<Codec>::build_block(const Graph &entity, NodeId id,
                 scratch.encoded.begin() + i * dim);
     }
 
-    error = codec_.encode(scratch.encoded_center.data(), scratch.encoded.data(),
-                          count,
-                          const_cast<char *>(block->codes()) +
-                              (offset / batch_size) * batch_bytes);
+    const size_t batch = offset / batch_size;
+    error = codec_.encode(
+        scratch.encoded_center.data(), scratch.encoded.data(), count,
+        codes + batch * batch_data_bytes_,
+        codes + low_rank_offset_ + batch * codec_.low_rank_bytes());
     if (error != 0) return false;
   }
 
@@ -439,7 +442,7 @@ bool QuantizedGraph<Codec>::dump(Writer &write) const {
 template <class Codec>
 template <class Graph, class Reader>
 int QuantizedGraph<Codec>::load(const Graph &entity, size_t doc_cnt,
-                                Reader &read, size_t bytes,
+                                Reader &read, size_t bytes, bool interleaved,
                                 const ailego::Params &page_params) {
   uint64_t header[3]{};
   if (bytes < sizeof(header) || !read(header, sizeof(header)) ||
@@ -462,10 +465,12 @@ int QuantizedGraph<Codec>::load(const Graph &entity, size_t doc_cnt,
   for (size_t id = 0; id < doc_cnt; ++id)
     valid_nodes[id] = entity.valid(NodeId(id));
 
+  const size_t batches = max_neighbors_ / Codec::kBatchSize;
+  const size_t meta_bytes = codec_.low_rank_bytes();
+  std::vector<char> metadata(interleaved ? batches * meta_bytes : 0);
   bool has_valid_node = false;
   for (size_t id = 0; id < doc_cnt; ++id) {
-    const auto *block =
-        reinterpret_cast<const Block *>(arena.get() + id * stride_);
+    auto *block = reinterpret_cast<Block *>(arena.get() + id * stride_);
     const bool valid = valid_nodes[id];
     has_valid_node |= valid;
     if (block->center_bytes != stored_center_bytes_ ||
@@ -485,6 +490,17 @@ int QuantizedGraph<Codec>::load(const Graph &entity, size_t doc_cnt,
       const NodeId neighbor = block->neighbors()[j];
       if (neighbor >= doc_cnt || !valid_nodes[neighbor])
         return IndexError_InvalidFormat;
+    }
+
+    if (!metadata.empty()) {
+      char *codes = block->codes();
+      for (size_t i = 0; i < batches; ++i) {
+        const char *src = codes + i * (batch_data_bytes_ + meta_bytes);
+        std::memcpy(metadata.data() + i * meta_bytes, src, meta_bytes);
+        std::memmove(codes + i * batch_data_bytes_, src + meta_bytes,
+                     batch_data_bytes_);
+      }
+      std::memcpy(codes + low_rank_offset_, metadata.data(), metadata.size());
     }
   }
 
@@ -764,7 +780,9 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
       const size_t code_offset = codes - reinterpret_cast<const char *>(block);
       const size_t bytes = std::min(size_t{4096}, index.stride_ - code_offset);
       index.prefetch_span(codes, bytes);
-      const size_t batch_bytes = index.codec_.batch_bytes();
+      if (index.codec_.low_rank_bytes() && index.low_rank_offset_ >= bytes)
+        __builtin_prefetch(codes + index.low_rank_offset_, 0, 3);
+      const size_t batch_bytes = index.batch_data_bytes_;
 
       // The end of the first block contains SymphonyQG's score factors.
       if (batch_bytes > bytes && batch_bytes >= 256)
@@ -823,9 +841,11 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
     }
 
     int score(size_t offset, const NodeId *, size_t count, float *distances) {
-      index.codec_.scan(
-          codes + (offset / Codec::kBatchSize) * index.codec_.batch_bytes(),
-          query, navigation_center, distances, uncertainty_bonus);
+      const size_t batch = offset / Codec::kBatchSize;
+      index.codec_.scan(codes + batch * index.batch_data_bytes_,
+                        codes + index.low_rank_offset_ +
+                            batch * index.codec_.low_rank_bytes(),
+                        query, navigation_center, distances, uncertainty_bonus);
       if (expanded.size() == 1 && offset == 0) {
         float maximum = 0.f;
         for (size_t i = 0; i < count; ++i)

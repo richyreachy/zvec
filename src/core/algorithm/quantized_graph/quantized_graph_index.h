@@ -51,11 +51,10 @@ class QuantizedGraphIndex {
   static constexpr const char *kRouterSegment = "qg.router";
   static constexpr const char *kSnapshotSegment = "quantized_graph.blocks";
 
-  // Version 1 binds the Block layout and codec packing. Empty/RaBitQ and V1
-  // codec payloads use one rotation; V2 payloads carry explicit rotation views.
-  // All fields are little-endian uint64_t on the supported x86-64 platform.
-  // Followed by codec bytes, graph {stride, count, entry}, then the raw arena.
-  // Router bytes live in their existing segment; bind them by size and CRC.
+  // V1 interleaves low-rank metadata with batches. V2 stores it at the node
+  // tail.
+  static constexpr uint64_t kInterleaved = 1;
+  static constexpr uint64_t kLowRankTail = 2;
   using SnapshotHeader = std::array<uint64_t, 10>;
   static constexpr uint64_t kSnapshotMagic = 0x3150414e53475153ULL;
 
@@ -175,11 +174,12 @@ class QuantizedGraphIndex {
     SnapshotReader read{segment};
     SnapshotHeader header{};
     if (!read(header.data(), sizeof(header)) || header[0] != kSnapshotMagic ||
-        header[1] != 1 || header[2] != dimension ||
-        header[3] != stored_vector_bytes || header[4] != uint64_t(cosine) ||
-        header[5] != uint64_t(fp16) || header[6] < 32 || header[6] > 256 ||
-        header[6] % 32 || header[7] > Codec::kMaxModelBytes ||
-        header[7] > read.remaining() || header[8] != router_data.size() ||
+        (header[1] != kInterleaved && header[1] != kLowRankTail) ||
+        header[2] != dimension || header[3] != stored_vector_bytes ||
+        header[4] != uint64_t(cosine) || header[5] != uint64_t(fp16) ||
+        header[6] < 32 || header[6] > 256 || header[6] % 32 ||
+        header[7] > Codec::kMaxModelBytes || header[7] > read.remaining() ||
+        header[8] != router_data.size() ||
         header[9] !=
             ailego::Crc32c::Hash(router_data.data(), router_data.size()))
       return IndexError_InvalidFormat;
@@ -197,8 +197,11 @@ class QuantizedGraphIndex {
         return ret == IndexError_InvalidArgument ? IndexError_InvalidFormat
                                                  : ret;
 
+      if (header[1] == kLowRankTail && !index->graph_.codec().low_rank_bytes())
+        return IndexError_InvalidFormat;
+
       ret = index->graph_.load(source, count, read, read.remaining(),
-                               page_params);
+                               header[1] == kInterleaved, page_params);
       if (ret != 0) return ret;
       if (read.remaining() != 0 || read.crc != segment->data_crc())
         return IndexError_InvalidFormat;
@@ -238,8 +241,10 @@ class QuantizedGraphIndex {
   template <class Writer>
   bool write_snapshot(Writer &write) const {
     const auto &quantizer_bytes = quantizer_data();
+    const auto version =
+        graph_.codec().low_rank_bytes() ? kLowRankTail : kInterleaved;
     const SnapshotHeader header{kSnapshotMagic,
-                                1,
+                                version,
                                 dimension_,
                                 stored_vector_bytes_,
                                 cosine_,
