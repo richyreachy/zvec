@@ -32,13 +32,14 @@ struct ArrayGraph {
       return value;
     }
   };
-  size_t dimension = 65, count = 24;
+  size_t dimension = 65, count;
   bool fp16, cosine, deleted = true;
   std::vector<float> floats;
   std::vector<uint16_t> halves;
   std::vector<std::vector<uint32_t>> edges;
 
-  ArrayGraph(bool half, bool angular) : fp16(half), cosine(angular) {
+  ArrayGraph(bool half, bool angular, size_t n = 24)
+      : count(n), fp16(half), cosine(angular) {
     std::mt19937 rng(718);
     std::uniform_real_distribution<float> uniform(-1.f, 1.f);
     floats.resize(count * dimension);
@@ -110,6 +111,111 @@ struct File {
     std::remove(name.c_str());
   }
 };
+
+TEST(QuantizedGraphIndex, LowRankMetadataAtNodeTail) {
+  if (!QuantizedGraphSupported()) GTEST_SKIP();
+  using Index = QuantizedGraphIndex;
+  ArrayGraph source(false, false, 68);
+  source.edges[0].resize(35);
+  source.edges[1].resize(12);
+  const size_t bytes = source.dimension * sizeof(float);
+  ailego::Params pages;
+  pages.set(quantized_graph_pages::kPolicy, std::string("hint"));
+
+  for (size_t rank : {8, 16, 32}) {
+    SCOPED_TRACE(rank);
+    QuantizedGraphEncodingOptions options;
+    options.threads = 2;
+    options.training_samples = 16;
+    options.max_neighbors = 64;
+    options.codec = QuantizedGraphEncodingOptions::Codec::LowRank;
+    options.block_dimension = 8;
+    options.rank = rank;
+    std::string model;
+    ASSERT_EQ(0, Index::train_codec(source, source.count, source.dimension,
+                                    false, false, options, model));
+    std::shared_ptr<Index> index;
+    ASSERT_EQ(0, Index::create(source.dimension, 64, false, bytes, {}, index,
+                               false, model));
+    ASSERT_EQ(0, index->build(source, source.count, 2, pages));
+
+    auto snapshot = [](const Index &graph) {
+      std::string result;
+      auto append = [&](const void *data, size_t n) {
+        result.append(static_cast<const char *>(data), n);
+        return true;
+      };
+      EXPECT_TRUE(graph.write_snapshot(append));
+      return result;
+    };
+    const auto current = snapshot(*index);
+    Index::SnapshotHeader header;
+    std::memcpy(header.data(), current.data(), sizeof(header));
+    ASSERT_EQ(Index::kLowRankTail, header[1]);
+    const size_t start = sizeof(header) + model.size();
+    uint64_t stride;
+    std::memcpy(&stride, current.data() + start, sizeof(stride));
+    const size_t arena = start + 3 * sizeof(uint64_t);
+    ASSERT_EQ(arena + source.count * stride, current.size());
+
+    std::optional<turbo::QuantizedGraphBlockQuantizer> codec;
+    ASSERT_EQ(0, turbo::QuantizedGraphBlockQuantizer::create(
+                     source.dimension, false, codec, model));
+    const size_t payload = codec->batch_data_bytes();
+    const size_t meta = 16 + rank * 2;
+    const size_t codes = 64 + 128 + 64 * sizeof(uint32_t);
+    ASSERT_EQ(stride, (codes + 2 * (payload + meta) + 63) & ~size_t{63});
+
+    // Recreate the V1 interleaved records, including partial and unused slots.
+    auto legacy = current;
+    header[1] = Index::kInterleaved;
+    std::memcpy(legacy.data(), header.data(), sizeof(header));
+    for (size_t i = 0; i < source.count; ++i) {
+      const size_t offset = arena + i * stride;
+      uint32_t neighbors;
+      std::memcpy(&neighbors, current.data() + offset, sizeof(neighbors));
+      const auto *src = current.data() + offset + codes;
+      for (size_t j = 0; j < 2; ++j) {
+        const auto *tail = src + 2 * payload + j * meta;
+        float scale;
+        std::memcpy(&scale, tail, sizeof(scale));
+        EXPECT_EQ(j * 32 < neighbors ? 1.f : 0.f, scale);
+        auto *dst = legacy.data() + offset + codes + j * (meta + payload);
+        std::memcpy(dst, tail, meta);
+        std::memcpy(dst + meta, src + j * payload, payload);
+      }
+    }
+
+    auto verify = [&](const std::string &data, int expected) {
+      File file;
+      auto dump = IndexFactory::CreateDumper("FileDumper");
+      ASSERT_EQ(0, dump->init({}));
+      ASSERT_EQ(0, dump->create(file.name));
+      ASSERT_EQ(data.size(), dump->write(data.data(), data.size()));
+      ASSERT_EQ(0,
+                dump->append(Index::kSnapshotSegment, data.size(), 0,
+                             ailego::Crc32c::Hash(data.data(), data.size())));
+      ASSERT_EQ(0, dump->close());
+      auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+      ASSERT_EQ(0, storage->init({}));
+      ASSERT_EQ(0, storage->open(file.name, false));
+      std::shared_ptr<Index> loaded;
+      ASSERT_EQ(expected, Index::load(source, source.count, source.dimension,
+                                      false, bytes, {}, false,
+                                      storage->get(Index::kSnapshotSegment),
+                                      loaded, pages));
+      if (!expected) {
+        EXPECT_EQ(current, snapshot(*loaded));
+      }
+      ASSERT_EQ(0, storage->close());
+    };
+    verify(current, 0);
+    verify(legacy, 0);
+    header[1] = 3;
+    std::memcpy(legacy.data(), header.data(), sizeof(header));
+    verify(legacy, IndexError_InvalidFormat);
+  }
+}
 
 TEST(QuantizedGraphIndex, InvalidCodecPreservesPublishedIndex) {
   if (!QuantizedGraphSupported()) GTEST_SKIP();

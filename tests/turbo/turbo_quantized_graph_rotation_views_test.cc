@@ -174,10 +174,10 @@ TEST(QuantizedGraphRotatorViews,
   EXPECT_EQ(core::IndexError_InvalidFormat,
             QuantizedGraphBlockQuantizer::create(100, true, parsed, oversized));
   EXPECT_EQ(quantizer_data, parsed->quantizer_data());
-  EXPECT_EQ(
-      core::IndexError_InvalidArgument,
-      parsed->encode(nullptr, nullptr,
-                     QuantizedGraphBlockQuantizer::kBatchSize + 1, nullptr));
+  EXPECT_EQ(core::IndexError_InvalidArgument,
+            parsed->encode(nullptr, nullptr,
+                           QuantizedGraphBlockQuantizer::kBatchSize + 1,
+                           nullptr, nullptr));
   auto extra = quantizer_data + '\0';
   EXPECT_EQ(core::IndexError_InvalidFormat,
             QuantizedGraphBlockQuantizer::create(100, true, parsed, extra));
@@ -194,9 +194,10 @@ TEST(QuantizedGraphBlockCodec, RejectsDegenerateRadialCalibration) {
   ASSERT_EQ(0, QuantizedGraphBlockQuantizer::create(64, false, codec, bytes));
   std::array<float, 64> center{}, neighbor{};
   neighbor[0] = 1.f;
-  std::vector<char> encoded(codec->batch_bytes());
+  std::vector<char> encoded(codec->batch_data_bytes());
   EXPECT_EQ(core::IndexError_Mismatch,
-            codec->encode(center.data(), neighbor.data(), 1, encoded.data()));
+            codec->encode(center.data(), neighbor.data(), 1, encoded.data(),
+                          nullptr));
 }
 
 TEST(QuantizedGraphRouterModel, InvalidProjectionAndOutputReportErrors) {

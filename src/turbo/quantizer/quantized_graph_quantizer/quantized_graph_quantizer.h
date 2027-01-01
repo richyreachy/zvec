@@ -85,13 +85,12 @@ class QuantizedGraphBlockQuantizer {
     return block_dim_ ? code_dim_ : encoded_dim();
   }
 
-  size_t anchor_bytes() const {
+  size_t low_rank_bytes() const {
     return rank_ ? 16 + rank_ * 2 : 0;
   }
 
-  size_t batch_bytes() const {
-    return anchor_bytes() +
-           rabitqlib::QGBatchDataMap<float>::data_bytes(quantized_dim());
+  size_t batch_data_bytes() const {
+    return rabitqlib::QGBatchDataMap<float>::data_bytes(quantized_dim());
   }
 
   void transform(const void *vector, std::vector<float> &out) const {
@@ -99,9 +98,10 @@ class QuantizedGraphBlockQuantizer {
   }
 
   int encode(const float *center, const float *vectors, size_t count,
-             char *codes) const {
+             char *codes, char *low_rank) const {
     if (count > kBatchSize) return core::IndexError_InvalidArgument;
     if (!count) return 0;
+    if (rank_ && !low_rank) return core::IndexError_InvalidArgument;
 
     if (!block_dim_) {
       rabitqlib::quant::quantize_qg_batch(vectors, center, count, encoded_dim(),
@@ -143,8 +143,8 @@ class QuantizedGraphBlockQuantizer {
       ailego::FloatHelper::ToFP16(z.data(), rank_, packed.data());
       ailego::FloatHelper::ToFP32(packed.data(), rank_, decoded.data());
       const float factors[4] = {scale, 0, 0, 0};
-      std::memcpy(codes, factors, 16);
-      std::memcpy(codes + 16, packed.data(), rank_ * 2);
+      std::memcpy(low_rank, factors, sizeof(factors));
+      std::memcpy(low_rank + sizeof(factors), packed.data(), rank_ * 2);
 
       for (float &value : decoded) value *= scale;
       double norm_difference = 0;
@@ -160,7 +160,6 @@ class QuantizedGraphBlockQuantizer {
       // ||q-a||^2 = mixed_distance - 2*q^T*U*z - K + norm_difference.
       // Fold the query-independent terms into the existing additive factor.
       correction -= norm_difference;
-      codes += anchor_bytes();
     }
 
     std::vector<uint8_t> compact(count * bytes, 0);
@@ -248,28 +247,28 @@ class QuantizedGraphBlockQuantizer {
     query.mean_distance = cosine_ ? float(1 - value) : float(value);
   }
 
-  void scan(const char *codes, Query &query, float center_distance,
-            float *distances, float uncertainty_bonus = 0) const {
+  void scan(const char *codes, const char *low_rank, Query &query,
+            float center_distance, float *distances,
+            float uncertainty_bonus = 0) const {
     float navigation = block_dim_ ? (1 - lambda_) * center_distance +
                                         lambda_ * query.mean_distance
                                   : center_distance;
 
     if (rank_) {
       float dot = 0, scale;
-      std::memcpy(&scale, codes, 4);
-      if (!quantized_graph_rank_dot(query.rank_query.data(), codes + 16, rank_,
-                                    &dot)) {
+      std::memcpy(&scale, low_rank, sizeof(scale));
+      if (!quantized_graph_rank_dot(query.rank_query.data(), low_rank + 16,
+                                    rank_, &dot)) {
         double exact = 0;
         for (size_t j = 0; j < rank_; ++j) {
           uint16_t value;
-          std::memcpy(&value, codes + 16 + 2 * j, 2);
+          std::memcpy(&value, low_rank + 16 + 2 * j, 2);
           exact +=
               double(query.rank_query[j]) * ailego::FloatHelper::ToFP32(value);
         }
         dot = float(exact);
       }
       navigation -= (cosine_ ? 1.f : 2.f) * scale * dot;
-      codes += anchor_bytes();
     }
 
     query.lookup.set_g_add(navigation);
